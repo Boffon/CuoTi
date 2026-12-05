@@ -207,6 +207,12 @@ async function complete() {
 }
 
 async function stopAndExit() {
+  // 结果页再点「回到组卷」时不能再走 complete()：会话已结束，
+  // 重复 complete 只会把 phase 又设成 done，看起来就是按钮没反应。
+  if (phase.value === 'done') {
+    backToSetup()
+    return
+  }
   if (session.value && answered.value > 0) {
     await complete()
     return
@@ -224,10 +230,14 @@ async function restartSame() {
 }
 
 function backToSetup() {
+  stopTimer()
   phase.value = 'setup'
   session.value = null
   queue.value = []
   resultMap.value = {}
+  cursor.value = 0
+  showAnswer.value = false
+  spent.value = 0
 }
 
 onMounted(() => {
@@ -497,7 +507,7 @@ onBeforeUnmount(() => stopTimer())
 
         <div class="btn-row" style="margin-top: 16px">
           <button class="btn btn-primary" @click="restartSame"><RotateCcw :size="14" /> 再做一遍</button>
-          <button class="btn" @click="stopAndExit">回到组卷</button>
+          <button class="btn" @click="backToSetup">回到组卷</button>
           <button class="btn" @click="ui.view = 'stats'">查看统计</button>
         </div>
       </template>

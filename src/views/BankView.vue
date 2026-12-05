@@ -52,7 +52,7 @@ import {
 } from '../utils/layout'
 import { buildLayoutImage, cropRegionsImage } from '../utils/layoutImage'
 import { requestStopBatchRecognition, startBatchRecognition } from '../utils/batchRecognition'
-import { mergeContinuationLines } from '../utils/reflow'
+import { normalizeRecognizedDoc } from '../utils/reflow'
 import { nextReview, reviewForMastery, todayKey } from '../utils/practice'
 import { answerTag, questionTag, quickTag, subjectName } from '../utils/label'
 import { answerSourceLabel, hasAnswerContent, isImageOnlyAnswer } from '../utils/answer'
@@ -976,12 +976,14 @@ function openPaper() {
     return
   }
   if (hasDraftContent.value) {
-    const merged = mergeContinuationLines(draft.value.content!)
-    if (merged.changed) {
-      draft.value.content = merged.doc
-      draft.value.text = docToPlainText(merged.doc)
+    // 打开文档时顺手整理：旧数据里的公式间距、被版面拆开的续行都在这里一次性修正，
+    // 保存后生效，不用逐段按 delete。
+    const normalized = normalizeRecognizedDoc(draft.value.content!)
+    if (normalized.changed) {
+      draft.value.content = normalized.doc
+      draft.value.text = docToPlainText(normalized.doc)
       dirty.value = true
-      toast('已合并断行，保存后生效', 'success', 2400)
+      toast('已整理公式间距与断行，保存后生效', 'success', 2600)
     }
   }
   paperOpen.value = true

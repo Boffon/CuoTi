@@ -137,7 +137,7 @@ function onEnter(event: KeyboardEvent) {
   display: inline-block;
   vertical-align: baseline;
   border-radius: 5px;
-  padding: 0 2px;
+  padding: 0 1px;
   max-width: 100%;
 }
 .math-node .math-render {

@@ -1,7 +1,7 @@
 {
   "name": "cuoti",
   "private": true,
-  "version": "0.6.1",
+  "version": "0.6.2",
   "type": "module",
   "description": "知错 · 一对一错题本（错题录入、分类检索、练习测试、学情统计）",
   "scripts": {

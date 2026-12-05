@@ -3,6 +3,8 @@ import 'katex/contrib/mhchem'
 import type { AiSettings, AnswerBlock, ContentDoc, ContentNode } from '../types'
 import { chat, type ChatMessage } from './ai'
 import { loadImage } from './image'
+import { normalizeRecognizedDoc } from './reflow'
+import { trimMathSpaces } from './text'
 
 export type LayoutAlign = 'left' | 'center' | 'right'
 export type LayoutSize = 'large' | 'normal' | 'small'
@@ -45,12 +47,13 @@ const USER_PROMPT = [
   '  {"type":"image","bbox":[0.2,0.5,0.45,0.3],"width":0.45,"align":"center","gapBefore":1}',
   ']}',
   '规则：',
-  '1. 每一行一个 line，按从上到下的顺序；不要把两行合并成一行，也不要替原文自动换行。',
+  '1. 同一句话因版面宽度折成两行时，合并为一个 line；只有另起段落、另起小问或另起选项时才新建 line。',
   '2. 段落内的公式放在 runs 里，类型为 math；独立成行的公式用 type=math。',
   '3. align 用 left/center/right；indent 用 0/1/2/3，表示行首缩进几个汉字宽；size 用 large/normal/small；gapBefore 用 0/1/2/3，表示本行前空几行。',
   '4. 图形、坐标图、表格一律用 type=image：bbox 是相对整张裁剪图的归一化坐标 [x,y,w,h]，width 是图形相对裁剪图宽度（0~1），不要用文字描述图形。',
   '5. LaTeX 不要带 $、\\( \\)、\\[ \\] 定界符；化学方程式用 \\ce{}。',
-  '6. 保留原文标点、空格、题号和选项顺序；看不清的字符写成 □，不要猜测。'
+  '6. 保留原文标点、题号和选项顺序；看不清的字符写成 □，不要猜测。',
+  '7. 公式与中文之间不要加空格：行内公式直接紧贴前后的汉字或中文标点；只有西文单词之间才保留空格。'
 ].join('\n')
 
 /** 调用视觉模型识别一道题，并转换成带版式信息的结构化内容 */
@@ -74,9 +77,12 @@ export async function recognizeQuestionLayout(config: AiSettings, imageDataUrl: 
   const blocks = parseLayoutBlocks(raw)
   if (!blocks.length) throw new Error('模型未返回可用的题目内容')
   const built = await buildContentDoc(blocks, imageDataUrl)
+  // 识别结果落库前统一整理：收紧公式两侧空白 + 合并被版面宽度拆开的续行，
+  // 用户拿到的是可直接使用的段落，不必再手动按 delete 拼接。
+  const normalized = normalizeRecognizedDoc(built.doc)
   return {
-    content: built.doc,
-    text: docToPlainText(built.doc),
+    content: normalized.doc,
+    text: docToPlainText(normalized.doc),
     warnings: built.warnings,
     mathCount: built.mathCount,
     figureCount: built.figureCount,
@@ -106,11 +112,12 @@ const ANSWER_USER_PROMPT = [
   ']}',
   '规则：',
   '1. 只转录答案本身，不要输出「答案：」「解析：」等标签，也不要解释。',
-  '2. 每一行一个 line，按从上到下的顺序，保留题号、小问标号与原文标点；不要把两行合并成一行。',
+  '2. 同一句话因版面宽度折成两行时合并为一个 line；另起步骤、另起小问时才新建 line，并保留题号、小问标号与原文标点。',
   '3. 段落内的公式放在 runs 里，类型为 math；独立成行的公式用 type=math。',
   '4. 图形、受力图、坐标图、表格一律用 type=image：bbox 是相对整张裁剪图的归一化坐标 [x,y,w,h]，width 是图形相对裁剪图宽度（0~1），不要用文字描述图形。',
   '5. LaTeX 不要带 $、\\( \\)、\\[ \\] 定界符；化学方程式用 \\ce{}。',
-  '6. 看不清的字符写成 □，不要猜测。'
+  '6. 看不清的字符写成 □，不要猜测。',
+  '7. 公式与中文之间不要加空格：行内公式直接紧贴前后的汉字或中文标点。'
 ].join('\n')
 
 /** 识别参考答案：文字行 + 图片块（图片只保留坐标，渲染时从原图裁剪） */
@@ -165,7 +172,7 @@ function toAnswerBlocks(blocks: LayoutBlock[]): { blocks: AnswerBlock[]; figureC
               run.type === 'text' ? run.text : run.display ? `$$${run.latex}$$` : `$${run.latex}$`
             )
             .join('')
-    const cleaned = (out.length === 0 ? stripAnswerLabel(text) : text.replace(/\r/g, '')).trim()
+    const cleaned = trimMathSpaces(out.length === 0 ? stripAnswerLabel(text) : text.replace(/\r/g, '')).trim()
     if (cleaned) out.push({ type: 'text', text: cleaned })
   }
   return { blocks: out, figureCount, warnings }
@@ -182,7 +189,7 @@ function stripAnswerLabel(text: string): string {
 /** 由块结构派生纯文本（用于导出、搜索与旧数据兜底），图片以 [图片] 占位 */
 export function answerBlocksToText(blocks: AnswerBlock[]): string {
   return blocks
-    .map((block) => (block.type === 'text' ? block.text : '[图片]'))
+    .map((block) => (block.type === 'text' ? trimMathSpaces(block.text) : '[图片]'))
     .join('\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
@@ -558,7 +565,7 @@ export function docToPlainText(doc: ContentDoc | undefined | null): string {
         if (child.type === 'text') line += (child.text ?? '').replace(/\u2060/g, '')
         else if (child.type === 'mathInline') line += `$${child.attrs?.latex ?? ''}$`
       }
-      if (line.trim()) lines.push(line)
+      if (line.trim()) lines.push(trimMathSpaces(line))
     } else if (node.type === 'mathBlock') {
       lines.push(`$${node.attrs?.latex ?? ''}$`)
     } else if (node.type === 'figure') {

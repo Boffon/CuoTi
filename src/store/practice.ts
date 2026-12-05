@@ -10,6 +10,16 @@ function withoutId<T extends { id: number }>(value: T): Omit<T, 'id'> {
   return rest
 }
 
+/**
+ * 写库前转纯 JSON。
+ * state.sessions 里的对象是 Vue 响应式代理，嵌套的 question_ids 也是代理数组，
+ * 浏览器后端（IndexedDB）直接 put 会抛 DataCloneError；桌面端虽然能序列化，
+ * 但统一转一次更稳，也避免把代理引用带进数据库。
+ */
+function plainOf<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T
+}
+
 export async function startSession(input: {
   mode: PracticeSession['mode']
   questionIds: number[]
@@ -92,7 +102,7 @@ export async function finishSession(sessionId: number): Promise<void> {
     right_count: attempts.filter((a) => a.result === 'right').length
   }
   state.sessions[index] = next
-  await db.put('sessions', next)
+  await db.put('sessions', plainOf(next))
   if (ui.practiceSessionId === sessionId) ui.practiceSessionId = null
 }
 
@@ -101,7 +111,7 @@ export async function abandonSession(sessionId: number): Promise<void> {
   if (index < 0) return
   const next: PracticeSession = { ...state.sessions[index], status: 'abandoned', finished_at: new Date().toISOString() }
   state.sessions[index] = next
-  await db.put('sessions', next)
+  await db.put('sessions', plainOf(next))
   if (ui.practiceSessionId === sessionId) ui.practiceSessionId = null
 }
 
