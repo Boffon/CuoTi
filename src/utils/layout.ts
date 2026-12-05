@@ -4,7 +4,7 @@ import type { AiSettings, AnswerBlock, ContentDoc, ContentNode } from '../types'
 import { chat, type ChatMessage } from './ai'
 import { loadImage } from './image'
 import { normalizeRecognizedDoc } from './reflow'
-import { trimMathSpaces } from './text'
+import { normalizeTextSpacing, stripSpaces } from './text'
 
 export type LayoutAlign = 'left' | 'center' | 'right'
 export type LayoutSize = 'large' | 'normal' | 'small'
@@ -53,7 +53,7 @@ const USER_PROMPT = [
   '4. 图形、坐标图、表格一律用 type=image：bbox 是相对整张裁剪图的归一化坐标 [x,y,w,h]，width 是图形相对裁剪图宽度（0~1），不要用文字描述图形。',
   '5. LaTeX 不要带 $、\\( \\)、\\[ \\] 定界符；化学方程式用 \\ce{}。',
   '6. 保留原文标点、题号和选项顺序；看不清的字符写成 □，不要猜测。',
-  '7. 公式与中文之间不要加空格：行内公式直接紧贴前后的汉字或中文标点；只有西文单词之间才保留空格。'
+  '7. 全文不要输出任何空格字符：汉字、数字、字母、公式、标点之间一律不加空格（写成「第3题」「共12人」「2kg」），也不要为了对齐补空格。'
 ].join('\n')
 
 /** 调用视觉模型识别一道题，并转换成带版式信息的结构化内容 */
@@ -117,7 +117,7 @@ const ANSWER_USER_PROMPT = [
   '4. 图形、受力图、坐标图、表格一律用 type=image：bbox 是相对整张裁剪图的归一化坐标 [x,y,w,h]，width 是图形相对裁剪图宽度（0~1），不要用文字描述图形。',
   '5. LaTeX 不要带 $、\\( \\)、\\[ \\] 定界符；化学方程式用 \\ce{}。',
   '6. 看不清的字符写成 □，不要猜测。',
-  '7. 公式与中文之间不要加空格：行内公式直接紧贴前后的汉字或中文标点。'
+  '7. 全文不要输出任何空格字符：汉字、数字、字母、公式、标点之间一律不加空格（写成「第3步」「共12次」「5N」），也不要为了对齐补空格。'
 ].join('\n')
 
 /** 识别参考答案：文字行 + 图片块（图片只保留坐标，渲染时从原图裁剪） */
@@ -172,7 +172,7 @@ function toAnswerBlocks(blocks: LayoutBlock[]): { blocks: AnswerBlock[]; figureC
               run.type === 'text' ? run.text : run.display ? `$$${run.latex}$$` : `$${run.latex}$`
             )
             .join('')
-    const cleaned = trimMathSpaces(out.length === 0 ? stripAnswerLabel(text) : text.replace(/\r/g, '')).trim()
+    const cleaned = stripSpaces(normalizeTextSpacing(out.length === 0 ? stripAnswerLabel(text) : text.replace(/\r/g, ''))).trim()
     if (cleaned) out.push({ type: 'text', text: cleaned })
   }
   return { blocks: out, figureCount, warnings }
@@ -189,7 +189,7 @@ function stripAnswerLabel(text: string): string {
 /** 由块结构派生纯文本（用于导出、搜索与旧数据兜底），图片以 [图片] 占位 */
 export function answerBlocksToText(blocks: AnswerBlock[]): string {
   return blocks
-    .map((block) => (block.type === 'text' ? trimMathSpaces(block.text) : '[图片]'))
+    .map((block) => (block.type === 'text' ? stripSpaces(normalizeTextSpacing(block.text)) : '[图片]'))
     .join('\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
@@ -565,7 +565,7 @@ export function docToPlainText(doc: ContentDoc | undefined | null): string {
         if (child.type === 'text') line += (child.text ?? '').replace(/\u2060/g, '')
         else if (child.type === 'mathInline') line += `$${child.attrs?.latex ?? ''}$`
       }
-      if (line.trim()) lines.push(trimMathSpaces(line))
+      if (line.trim()) lines.push(stripSpaces(normalizeTextSpacing(line)))
     } else if (node.type === 'mathBlock') {
       lines.push(`$${node.attrs?.latex ?? ''}$`)
     } else if (node.type === 'figure') {

@@ -77,12 +77,12 @@ onBeforeUnmount(() => editor.value?.destroy())
   outline: none;
   color: var(--text);
   font-size: 13.5px;
-  line-height: 1.85;
+  line-height: 1.7;
   white-space: pre-wrap;
   word-break: break-word;
 }
 .content-editor :deep(.content-editor-body p) {
-  margin: 0 0 8px;
+  margin: 0 0 6px;
 }
 .content-editor :deep(.content-editor-body p:last-child) {
   margin-bottom: 0;
@@ -109,7 +109,7 @@ onBeforeUnmount(() => editor.value?.destroy())
   color: #1a1a1a;
   font-family: 'SimSun', 'Songti SC', 'Noto Serif CJK SC', 'Source Han Serif SC', serif;
   font-size: var(--paper-base-size, 17px);
-  line-height: var(--paper-line-height, 1.95);
+  line-height: var(--paper-line-height, 1.7);
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -138,13 +138,13 @@ onBeforeUnmount(() => editor.value?.destroy())
   font-size: 0.86em;
 }
 .content-editor--paper :deep(.content-editor-body p[data-gap-before='1']) {
-  margin-top: 1.95em;
+  margin-top: 1.7em;
 }
 .content-editor--paper :deep(.content-editor-body p[data-gap-before='2']) {
-  margin-top: 3.9em;
+  margin-top: 3.4em;
 }
 .content-editor--paper :deep(.content-editor-body p[data-gap-before='3']) {
-  margin-top: 5.85em;
+  margin-top: 5.1em;
 }
 .content-editor--paper :deep(.math-node.is-block) {
   background: transparent;

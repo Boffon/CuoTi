@@ -28,6 +28,60 @@ export function trimMathSpaces(text: string): string {
   return out
 }
 
+/** 汉字范围（不含全角空格，避免把段首缩进当成分隔符去掉） */
+const HAN_CHAR = '\\u3400-\\u4dbf\\u4e00-\\u9fff'
+/** 数字与汉字之间只收紧半角空格与不换行空格；全角空格常用于缩进，保留 */
+const NUM_SPACE = ' \\t\\u00a0'
+
+/**
+ * 去掉汉字与阿拉伯数字之间的多余空白（`第 1 题` → `第1题`）。
+ *
+ * 中文排版里数字与汉字之间不需要空格；模型转录时却常按版面写成
+ * `共 12 名`、`第 3 组`，在整段正文里会显得松散、间距不统一。
+ *
+ * 只处理「汉字 ⇄ 数字」这一种相邻关系：
+ * - `2 kg`、`10 m/s²` 这类「数字 + 西文单位」保持 SI 规范的空格；
+ * - 公式、括号、选项对齐的空格都不在这里处理。
+ */
+export function trimNumberSpaces(text: string): string {
+  if (!text) return ''
+  const beforeNum = new RegExp(`([${HAN_CHAR}])[${NUM_SPACE}]+(\\d)`, 'g')
+  const afterNum = new RegExp(`(\\d)[${NUM_SPACE}]+([${HAN_CHAR}])`, 'g')
+  return text.replace(beforeNum, '$1$2').replace(afterNum, '$1$2')
+}
+
+/** 正文间距统一入口：先收紧公式两侧，再收紧数字与汉字之间 */
+export function normalizeTextSpacing(text: string): string {
+  return trimNumberSpaces(trimMathSpaces(text))
+}
+
+/**
+ * 删除文本里的全部空格字符（半角空格、全角空格 U+3000、不换行空格 U+00A0）。
+ *
+ * 用于「识别生成的内容一律不留空格」：只删空格本身，不动标点、换行、制表符
+ * 与字符顺序，也不做任何语序调整。
+ *
+ * 两个例外：
+ * - LaTeX 控制空格 `\ `（反斜杠后紧跟空格）保留，否则公式语法会被破坏；
+ * - 此前合并断行时插入的零宽连接符 U+2060 一并清掉（它本身就是排版辅助字符）。
+ */
+export function stripSpaces(text: string): string {
+  if (!text) return ''
+  let out = ''
+  for (const ch of text) {
+    if (ch === ' ' || ch === '\u3000' || ch === '\u00a0') {
+      if (out.endsWith('\\')) {
+        out += ch
+        continue
+      }
+      continue
+    }
+    if (ch === '\u2060') continue
+    out += ch
+  }
+  return out
+}
+
 /** 统一分点编号：把 1）/(1/1、/1. 等写成完整的（1），避免出现只有一半括号 */
 export function normalizeNumberedList(text: string): string {
   return text

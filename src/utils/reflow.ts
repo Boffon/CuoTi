@@ -1,4 +1,5 @@
 import type { ContentDoc, ContentNode } from '../types'
+import { stripSpaces, trimNumberSpaces } from './text'
 
 const WORD_JOINER = '\u2060'
 const TERMINAL = /[。！？；：]$/
@@ -65,12 +66,18 @@ function mergeParagraphs(prev: ContentNode, next: ContentNode): ContentNode {
   const firstText = first?.type === 'text' ? (first.text ?? '').replace(/^\s+/, '') : ''
   let separator = ''
   if (lastText && firstText) {
-    const cjkEnd = /[\u4e00-\u9fff]$/.test(lastText)
-    const cjkStart = /^[\u4e00-\u9fff]/.test(firstText)
-    const asciiEnd = /[A-Za-z0-9]$/.test(lastText)
-    const asciiStart = /^[A-Za-z0-9]/.test(firstText)
-    if (cjkEnd && cjkStart) separator = WORD_JOINER
-    else if ((asciiEnd && asciiStart) || (cjkEnd && asciiStart) || (asciiEnd && cjkStart)) separator = ' '
+    const hanEnd = /[\u3400-\u4dbf\u4e00-\u9fff]$/.test(lastText)
+    const hanStart = /^[\u3400-\u4dbf\u4e00-\u9fff]/.test(firstText)
+    const digitEnd = /\d$/.test(lastText)
+    const digitStart = /^\d/.test(firstText)
+    const latinEnd = /[A-Za-z]$/.test(lastText)
+    const latinStart = /^[A-Za-z]/.test(firstText)
+    if (hanEnd && hanStart) separator = WORD_JOINER
+    else if (latinEnd && latinStart) separator = ' '
+    // 汉字与数字直接相连（`共` + `12名` → `共12名`），不加空格
+    else if ((hanEnd && digitStart) || (digitEnd && hanStart)) separator = ''
+    // 汉字与西文单词之间保留一个空格，避免粘连
+    else if ((hanEnd && latinStart) || (latinEnd && hanStart)) separator = ' '
   }
 
   const mergedContent = [
@@ -164,6 +171,13 @@ export function normalizeMathSpacing(doc: ContentDoc): { doc: ContentDoc; change
         }
       }
 
+      // 汉字与数字之间不留空格（`第 3 题` → `第3题`，`共 12 名` → `共12名`）
+      const numTight = trimNumberSpaces(text)
+      if (numTight !== text) {
+        changed = true
+        text = numTight
+      }
+
       if (text) tightened.push({ ...child, text })
       else changed = true
     }
@@ -192,14 +206,58 @@ export function normalizeMathSpacing(doc: ContentDoc): { doc: ContentDoc; change
 }
 
 /**
- * 识别结果落库前的统一整理：先收紧公式间距，再合并断行。
- * 顺序不能反 —— 合并依赖干净的段落边界。
+ * 删除文档里所有文本节点的空格字符（半角/全角/不换行），
+ * 只保留原字符、标点与段落结构；空格删完变成空的文本节点直接移除。
+ */
+export function stripDocSpaces(doc: ContentDoc): { doc: ContentDoc; changed: boolean } {
+  let changed = false
+
+  const content = (doc.content ?? []).map((node) => {
+    if (node.type !== 'paragraph' || !node.content?.length) return node
+
+    const kept: ContentNode[] = []
+    for (const child of node.content) {
+      if (child.type !== 'text') {
+        kept.push(child)
+        continue
+      }
+      const text = stripSpaces(child.text ?? '')
+      if (text !== (child.text ?? '')) changed = true
+      if (!text) continue
+
+      const prev = kept[kept.length - 1]
+      if (prev?.type === 'text') {
+        kept[kept.length - 1] = { ...prev, text: `${prev.text ?? ''}${text}` }
+        changed = true
+        continue
+      }
+      kept.push({ ...child, text })
+    }
+
+    if (!kept.length) {
+      changed = true
+      return null
+    }
+    return { ...node, content: kept }
+  })
+
+  const filtered = content.filter((node): node is ContentNode => node !== null)
+  return changed ? { doc: { ...doc, content: filtered }, changed: true } : { doc, changed: false }
+}
+
+/**
+ * 识别结果落库前的统一整理：收紧公式间距 → 删除全部空格 → 合并断行 → 再删一次。
+ *
+ * 最后一轮删除是必要的：合并续行时会按语种插入分隔符（西文间空格、汉字间零宽符），
+ * 而「识别内容不留空格」是硬要求，所以合并完再清一遍。
  */
 export function normalizeRecognizedDoc(doc: ContentDoc): { doc: ContentDoc; changed: boolean } {
   const spacing = normalizeMathSpacing(doc)
-  const merged = mergeContinuationLines(spacing.doc)
+  const stripped = stripDocSpaces(spacing.doc)
+  const merged = mergeContinuationLines(stripped.doc)
+  const final = stripDocSpaces(merged.doc)
   return {
-    doc: merged.doc,
-    changed: spacing.changed || merged.changed
+    doc: final.doc,
+    changed: spacing.changed || stripped.changed || merged.changed || final.changed
   }
 }

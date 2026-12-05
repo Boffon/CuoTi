@@ -22,7 +22,7 @@ const blockGap = computed(() => {
 })
 const blockStyle = computed(() => {
   if (!display.value) return undefined
-  const style: Record<string, string> = { marginTop: `${blockGap.value * 1.95}em` }
+  const style: Record<string, string> = { marginTop: `${blockGap.value * 1.7}em` }
   if (blockSize.value === 'large') style.fontSize = '1.18em'
   else if (blockSize.value === 'small') style.fontSize = '0.86em'
   return style
@@ -148,7 +148,7 @@ function onEnter(event: KeyboardEvent) {
   display: block;
   width: 100%;
   padding: 6px 8px;
-  margin: 4px 0;
+  margin: 3px 0;
   background: #f8fafc;
   border: 1px solid var(--border);
   border-radius: 7px;

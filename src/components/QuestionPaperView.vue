@@ -680,7 +680,7 @@ onMounted(() =>
   box-shadow: 0 8px 28px rgba(15, 23, 42, 0.12);
   font-family: 'SimSun', 'Songti SC', 'Noto Serif CJK SC', 'Source Han Serif SC', serif;
   --paper-base-size: 17px;
-  --paper-line-height: 1.95;
+  --paper-line-height: 1.7;
 }
 .paper-divider {
   display: flex;

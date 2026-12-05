@@ -1985,7 +1985,7 @@ onBeforeUnmount(() => {
   border-radius: 9px;
   cursor: zoom-in;
   --paper-base-size: 12px;
-  --paper-line-height: 1.8;
+  --paper-line-height: 1.7;
 }
 .paper-mini :deep(.content-editor) {
   pointer-events: none;

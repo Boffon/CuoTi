@@ -78,7 +78,7 @@ async function buildAnswerSection(question: Question, baseFontPx: number): Promi
   title.style.cssText = `font-size:${baseFontPx * 0.9}px;font-weight:600;color:#334155;margin-bottom:${baseFontPx * 0.2}px;`
 
   const body = document.createElement('div')
-  body.style.cssText = `font-size:${baseFontPx * 0.9}px;line-height:1.85;color:#334155;white-space:normal;word-break:break-word;`
+  body.style.cssText = `font-size:${baseFontPx * 0.9}px;line-height:1.7;color:#334155;white-space:normal;word-break:break-word;`
 
   let drew = false
 
@@ -138,9 +138,9 @@ function createOffscreenHost(widthPx: number, baseFontPx: number): { sandbox: HT
     'color:#111111',
     `font-family:${FONT_FAMILY}`,
     `font-size:${baseFontPx}px`,
-    'line-height:1.95',
+    'line-height:1.7',
     `--paper-base-size:${baseFontPx}px`,
-    '--paper-line-height:1.95'
+    '--paper-line-height:1.7'
   ].join(';')
 
   sandbox.appendChild(host)

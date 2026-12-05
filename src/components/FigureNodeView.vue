@@ -26,7 +26,7 @@ const gap = computed(() => {
 
 const figureStyle = computed(() => ({
   width: `${width.value * 100}%`,
-  marginTop: `${gap.value * 1.95}em`,
+  marginTop: `${gap.value * 1.7}em`,
   marginBottom: '0',
   marginLeft: align.value === 'left' ? '0' : 'auto',
   marginRight: align.value === 'right' ? '0' : 'auto'
