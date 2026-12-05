@@ -6,6 +6,7 @@ import type { ContentDoc, ContentNode, ExportOptions, Question } from '../types'
 import { loadImage } from './image'
 import { hasContentDoc } from './layout'
 import { renderMathText } from './mathText'
+import { normalizeNumberedList } from './text'
 
 const FONT_FAMILY = "'SimSun', 'Songti SC', 'Noto Serif CJK SC', 'Source Han Serif SC', serif"
 
@@ -58,7 +59,17 @@ function withTimeout<T>(task: Promise<T>, ms: number, message: string): Promise<
   })
 }
 
-function buildAnswerSection(answer: string, baseFontPx: number): HTMLElement {
+/**
+ * 答案区 DOM。三级回退，保证「有答案就一定画出来」：
+ * 1) 结构化块（文字 + 按 bbox 从答案原图裁出的插图）；
+ * 2) 纯文字答案；
+ * 3) 整张答案原图（图片题，完全不依赖识别结果）。
+ */
+async function buildAnswerSection(question: Question, baseFontPx: number): Promise<HTMLElement | null> {
+  const blocks = question.answerBlocks ?? []
+  const text = question.answer.trim()
+  if (!blocks.length && !text && !question.answerImage) return null
+
   const section = document.createElement('div')
   section.style.cssText = `margin-top:${baseFontPx * 1.6}px;border-top:1px dashed #cbd5e1;padding-top:${baseFontPx * 0.6}px;`
 
@@ -67,11 +78,101 @@ function buildAnswerSection(answer: string, baseFontPx: number): HTMLElement {
   title.style.cssText = `font-size:${baseFontPx * 0.9}px;font-weight:600;color:#334155;margin-bottom:${baseFontPx * 0.2}px;`
 
   const body = document.createElement('div')
-  body.innerHTML = renderMathText(answer.trim())
   body.style.cssText = `font-size:${baseFontPx * 0.9}px;line-height:1.85;color:#334155;white-space:normal;word-break:break-word;`
 
+  let drew = false
+
+  if (blocks.length) {
+    const source = question.answerImage ? await loadImageSafe(question.answerImage) : null
+    for (const block of blocks) {
+      if (block.type === 'text') {
+        if (!block.text?.trim()) continue
+        const line = document.createElement('div')
+        line.innerHTML = renderMathText(normalizeNumberedList(block.text))
+        body.appendChild(line)
+        drew = true
+        continue
+      }
+      const cropped = source ? cropFigure(source, block.bbox) : ''
+      if (!cropped) continue
+      const align = block.align ?? 'left'
+      const row = document.createElement('div')
+      row.style.cssText = `display:flex;margin:${Math.round(baseFontPx * 0.25)}px 0;justify-content:${
+        align === 'center' ? 'center' : align === 'right' ? 'flex-end' : 'flex-start'
+      };`
+      const img = document.createElement('img')
+      img.src = cropped
+      img.style.cssText = `width:${Math.round(Math.min(1, Math.max(0.1, block.width || 1)) * 100)}%;height:auto;display:block;`
+      row.appendChild(img)
+      body.appendChild(row)
+      drew = true
+    }
+  }
+
+  if (!drew && text) {
+    body.innerHTML = renderMathText(text)
+    drew = true
+  }
+  if (!drew && question.answerImage) {
+    const img = document.createElement('img')
+    img.src = question.answerImage
+    img.style.cssText = 'width:100%;height:auto;display:block;'
+    body.appendChild(img)
+    drew = true
+  }
+
+  if (!drew) return null
   section.append(title, body)
   return section
+}
+
+/** 构造与题目文档同宽同字号的离屏容器，保证答案与正文版式一致 */
+function createOffscreenHost(widthPx: number, baseFontPx: number): { sandbox: HTMLElement; host: HTMLElement } {
+  const sandbox = document.createElement('div')
+  sandbox.style.cssText = 'position:fixed;left:-30000px;top:0;width:0;height:0;overflow:visible;z-index:-1;'
+
+  const host = document.createElement('div')
+  host.style.cssText = [
+    `width:${widthPx}px`,
+    'background:#ffffff',
+    'color:#111111',
+    `font-family:${FONT_FAMILY}`,
+    `font-size:${baseFontPx}px`,
+    'line-height:1.95',
+    `--paper-base-size:${baseFontPx}px`,
+    '--paper-line-height:1.95'
+  ].join(';')
+
+  sandbox.appendChild(host)
+  document.body.appendChild(sandbox)
+  return { sandbox, host }
+}
+
+/** 图片题导出时单独渲染答案区，调用方把结果拼在题目原图下方 */
+export async function renderAnswerBlock(
+  question: Question,
+  widthPx: number,
+  baseFontPx: number
+): Promise<HTMLCanvasElement | null> {
+  const { sandbox, host } = createOffscreenHost(widthPx, baseFontPx)
+  try {
+    const section = await buildAnswerSection(question, baseFontPx)
+    if (!section) return null
+    host.appendChild(section)
+
+    await withTimeout(Promise.resolve(document.fonts.ready), FONT_READY_MS, '字体加载超时').catch(() => undefined)
+    await settleImages(host)
+    cleanupImages(host)
+    await settleImages(host)
+    await nextTick()
+
+    return await withTimeout(captureCanvas(host), RENDER_TIMEOUT_MS, '答案渲染超时')
+  } catch (error) {
+    console.warn('[export] 答案区渲染失败', question.id, error)
+    return null
+  } finally {
+    sandbox.remove()
+  }
 }
 
 async function waitForEditor(root: HTMLElement): Promise<boolean> {
@@ -288,23 +389,7 @@ export async function renderQuestionBlock(
 ): Promise<RenderQuestionResult> {
   if (!hasContentDoc(question.content)) return { canvas: null, error: '没有可排版的题目文档内容' }
 
-  const sandbox = document.createElement('div')
-  sandbox.style.cssText = 'position:fixed;left:-30000px;top:0;width:0;height:0;overflow:visible;z-index:-1;'
-
-  const host = document.createElement('div')
-  host.style.cssText = [
-    `width:${widthPx}px`,
-    'background:#ffffff',
-    'color:#111111',
-    `font-family:${FONT_FAMILY}`,
-    `font-size:${baseFontPx}px`,
-    'line-height:1.95',
-    `--paper-base-size:${baseFontPx}px`,
-    '--paper-line-height:1.95'
-  ].join(';')
-
-  sandbox.appendChild(host)
-  document.body.appendChild(sandbox)
+  const { sandbox, host } = createOffscreenHost(widthPx, baseFontPx)
 
   let app: App | null = null
 
@@ -320,8 +405,9 @@ export async function renderQuestionBlock(
       return { canvas: null, error: '题目文档编辑器初始化失败' }
     }
 
-    if (options.showAnswer && question.answer.trim()) {
-      host.appendChild(buildAnswerSection(question.answer, baseFontPx))
+    if (options.showAnswer) {
+      const answerSection = await buildAnswerSection(question, baseFontPx)
+      if (answerSection) host.appendChild(answerSection)
     }
 
     await withTimeout(Promise.resolve(document.fonts.ready), FONT_READY_MS, '字体加载超时').catch(() => undefined)

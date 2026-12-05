@@ -58,7 +58,9 @@ const answerHtml = computed(() => renderMathText(normalizeNumberedList(props.ans
 const analysisHtml = computed(() => renderMathText(normalizeNumberedList(props.analysis)))
 const figurePreviewStyle = computed(() => (figurePreview.value ? figureStyle(figurePreview.value, true) : {}))
 const answerFigures = computed(() => props.answerBlocks.filter((block): block is AnswerImageBlock => block.type === 'image'))
-const hasAnswerContent = computed(() => !!props.answer.trim() || props.answerBlocks.length > 0)
+const hasAnswerContent = computed(() => !!props.answer.trim() || props.answerBlocks.length > 0 || !!props.answerImage)
+/** 答案只有图片（图片题）：直接整图展示，不依赖任何识别结果 */
+const answerImageOnly = computed(() => !!props.answerImage && !props.answer.trim() && !props.answerBlocks.length)
 const hasContent = computed(() => hasContentDoc(props.modelValue))
 
 /** 图片块按 answerImage 的相对坐标裁剪渲染，避免把同一张图再存一份 */
@@ -163,8 +165,8 @@ function applyAnswerImage(dataUrl: string) {
   emit('update:answer-image', dataUrl)
   toast(
     compare.value
-      ? '已放入答案原图（右侧「答案原图」区块），点「AI 识别答案」可转为文字'
-      : '已放入答案原图，点「显示右栏」查看，再点「AI 识别答案」可转为文字',
+      ? '已放入答案图片，将直接按原图展示；如需文字版再点「AI 识别答案」'
+      : '已放入答案图片，将直接按原图展示；如需文字版可「显示右栏」再识别',
     'info',
     3600
   )
@@ -179,8 +181,8 @@ function confirmReplaceWithImage() {
   emit('update:answer', '')
   toast(
     compare.value
-      ? '已用图片替换答案文字，图片在右侧「答案原图」，可点「AI 识别答案」转回文字'
-      : '已用图片替换答案文字，点「显示右栏」查看答案原图',
+      ? '已用图片替换答案文字，答案按原图展示；如需文字版再点「AI 识别答案」'
+      : '已用图片替换答案文字，答案按原图展示；如需文字版可「显示右栏」再识别',
     'info',
     3600
   )
@@ -300,6 +302,7 @@ onMounted(() =>
         </header>
 
         <div class="paper-body" :class="{ 'paper-body--compare': compare }">
+          <input ref="answerFileInput" type="file" accept="image/*" class="paper-file-input" @change="onAnswerFileChange" />
           <div class="paper-stage">
             <article class="paper-sheet">
               <div v-if="!hasContent" class="paper-doc-empty">
@@ -326,10 +329,42 @@ onMounted(() =>
 
               <section class="paper-section">
                 <header class="paper-section-head">
-                  <h3 class="paper-section-title">参考答案</h3>
+                  <h3 class="paper-section-title">
+                    参考答案
+                    <span v-if="answerImageOnly" class="paper-answer-mode">图片答案 · 原图展示</span>
+                  </h3>
+                  <div v-if="props.answerImage" class="paper-section-actions">
+                    <button
+                      type="button"
+                      class="paper-ai-btn"
+                      :disabled="props.answerRecognizing"
+                      title="把这张答案原图识别成文字与公式（可随时再点）"
+                      @click="recognizeAnswer"
+                    >
+                      <Loader2 v-if="props.answerRecognizing" :size="12" class="spin" />
+                      <Sparkles v-else :size="12" /> AI 识别
+                    </button>
+                    <button
+                      type="button"
+                      class="paper-ai-btn"
+                      :disabled="props.answerRecognizing"
+                      @click="answerFileInput?.click()"
+                    >
+                      <ImagePlus :size="12" /> 替换答案图
+                    </button>
+                  </div>
+                  <button
+                    v-else
+                    type="button"
+                    class="paper-ai-btn"
+                    :disabled="props.answerRecognizing"
+                    @click="answerFileInput?.click()"
+                  >
+                    <ImagePlus :size="12" /> 导入答案图
+                  </button>
                 </header>
                 <div v-if="!compare" class="paper-answer-aside-hint">
-                  <span>{{ props.answerImage ? '答案原图已保存，当前右栏隐藏' : '答案原图在右侧栏导入与识别' }}</span>
+                  <span>{{ hasAnswerContent ? '答案已在下方展示；替换或识别可打开右栏' : '答案原图在右侧栏导入与识别' }}</span>
                   <button type="button" class="paper-link-btn" @click="compare = true">显示右栏</button>
                 </div>
                 <div class="paper-answer-body" tabindex="0" @paste="onAnswerPaste">
@@ -359,7 +394,18 @@ onMounted(() =>
                         </template>
                       </div>
                       <div v-else-if="props.answer.trim()" class="paper-richtext" v-html="answerHtml" />
-                      <span v-else class="paper-placeholder">尚未填写，可直接输入；粘贴截图会放到右侧「答案原图」</span>
+                      <div v-else-if="props.answerImage" class="paper-answer-figure">
+                        <img
+                          :src="props.answerImage"
+                          alt="参考答案图片"
+                          title="点击放大预览"
+                          @click.stop="answerPreview = props.answerImage"
+                        />
+                        <button type="button" class="paper-link-btn" @click.stop="answerEditing = true">
+                          改为手动输入文字答案
+                        </button>
+                      </div>
+                      <span v-else class="paper-placeholder">尚未填写；可直接输入文字，或粘贴答案截图，会按原图展示</span>
                     </div>
                   </template>
                   <template v-else>
@@ -372,7 +418,7 @@ onMounted(() =>
                       :value="props.answer"
                       rows="2"
                       spellcheck="false"
-                      placeholder="尚未填写，可直接输入；粘贴截图会放到右侧「答案原图」"
+                      placeholder="尚未填写；可直接输入文字，或粘贴答案截图，会按原图展示"
                       @input="onAnswerInput"
                       @blur="answerEditing = false"
                     />
@@ -501,13 +547,6 @@ onMounted(() =>
                     <Sparkles v-else :size="12" /> AI 识别答案
                   </button>
                 </div>
-                <input
-                  ref="answerFileInput"
-                  type="file"
-                  accept="image/*"
-                  class="paper-file-input"
-                  @change="onAnswerFileChange"
-                />
               </div>
               <div v-if="props.answerRecognizing" class="paper-answer-status">
                 <Loader2 :size="12" class="spin" /> 正在识别图片中的文字与公式…
@@ -516,7 +555,7 @@ onMounted(() =>
                 v-if="props.answerImage"
                 ref="answerImageBlock"
                 class="paper-answer-image"
-                :class="{ 'is-thumb': !!props.answer.trim(), 'is-flash': answerImageFlash }"
+                :class="{ 'is-thumb': hasAnswerContent, 'is-flash': answerImageFlash }"
               >
                 <img
                   :src="props.answerImage"
@@ -667,6 +706,12 @@ onMounted(() =>
   gap: 8px;
   margin-bottom: 4px;
 }
+.paper-section-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
 .paper-section-title {
   margin: 0;
   color: #1a1a1a;
@@ -780,6 +825,32 @@ onMounted(() =>
 }
 .paper-answer-body {
   outline: none;
+}
+/* 图片题：参考答案直接按原图展示，无需识别 */
+.paper-answer-figure {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+.paper-answer-figure img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #fff;
+  cursor: zoom-in;
+}
+.paper-answer-mode {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: #eef2ff;
+  color: #4f46e5;
+  font-size: 10.5px;
+  font-weight: 500;
+  vertical-align: middle;
 }
 .paper-answer-image {
   margin: 0;

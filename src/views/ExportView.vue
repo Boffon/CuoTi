@@ -15,21 +15,25 @@ import {
   Package,
   Plus,
   Presentation,
+  ScanLine,
   Search,
   Sparkles,
   X
 } from 'lucide-vue-next'
 import { exportQuestions, FORMAT_LABELS, type ExportFormat } from '../utils/exporters'
-import { downloadBlob } from '../utils/image'
+import { downloadBlob, normalizeImageScale } from '../utils/image'
 import { blobToBase64 } from '../utils/base64'
 import { writeFileAt } from '../utils/storage'
 import { save } from '@tauri-apps/plugin-dialog'
 import { isTauri } from '@tauri-apps/api/core'
 import { paperOf, state, ui, updateQuestion } from '../store'
 import { hasContentDoc, recognizeQuestionLayout } from '../utils/layout'
+import { hasAnswerContent } from '../utils/answer'
 import { buildLayoutImage } from '../utils/layoutImage'
 import { toast } from '../composables/toast'
 import AppModal from '../components/AppModal.vue'
+import ImageSizeControl from '../components/ImageSizeControl.vue'
+import { orderQuestions, shuffledIds, type QuestionOrderMode } from '../utils/questionOrder'
 import type { ExportOptions, Question } from '../types'
 
 const format = ref<ExportFormat>('pdf')
@@ -47,6 +51,17 @@ const contentErrors = reactive<Record<number, string>>({})
 const titleEdited = ref(false)
 const subtitleEdited = ref(false)
 
+/** 导出顺序：自定义（录入/拖拽）、题目 ID、题型、随机 */
+const orderMode = ref<QuestionOrderMode>('custom')
+/** 随机顺序快照：只在进入随机或选择集变化时更新，避免界面与导出各随机一次 */
+const randomIds = ref<number[]>([])
+const ORDER_MODES: { key: QuestionOrderMode; label: string }[] = [
+  { key: 'custom', label: '自定义（拖拽排序）' },
+  { key: 'id', label: '按题目 ID' },
+  { key: 'type', label: '按题型分组' },
+  { key: 'random', label: '随机顺序' }
+]
+
 const options = reactive<ExportOptions>({
   title: '',
   subtitle: '',
@@ -56,7 +71,8 @@ const options = reactive<ExportOptions>({
   pageSize: 'a4',
   margin: 18,
   scale: 1,
-  fileName: ''
+  fileName: '',
+  contentMode: 'auto'
 })
 
 const formats: { key: ExportFormat; label: string; desc: string; icon: typeof FileText }[] = [
@@ -66,9 +82,73 @@ const formats: { key: ExportFormat; label: string; desc: string; icon: typeof Fi
   { key: 'zip', label: FORMAT_LABELS.zip, desc: '全部题目原图 + 清单，便于归档', icon: Package }
 ]
 
-const selectedQuestions = computed(() =>
+/** 选择集（未排序）：所有勾选题目按录入/拖拽的原始顺序 */
+const baseSelectedQuestions = computed(() =>
   ui.exportIds.map((id) => state.questions.find((q) => q.id === id)).filter((q): q is NonNullable<typeof q> => !!q)
 )
+const selectionKey = computed(() => ui.exportIds.join(','))
+
+/** 随机顺序快照：保留已有序，新增项随机追加 */
+function syncRandomOrder(shuffleAll = false): void {
+  const valid = new Set(ui.exportIds)
+  const kept = shuffleAll ? [] : randomIds.value.filter((id) => valid.has(id))
+  const missing = ui.exportIds.filter((id) => !kept.includes(id))
+  randomIds.value = [...kept, ...shuffledIds(missing)]
+}
+
+watch(orderMode, (mode) => {
+  if (mode === 'random') syncRandomOrder(true)
+})
+
+watch(selectionKey, () => {
+  if (orderMode.value === 'random') syncRandomOrder(false)
+})
+
+/**
+ * 最终顺序：界面列表、拖拽位置与所有导出格式都读这一份。
+ * 导出器接收的就是这个数组，因此不存在「界面显示一套、文件里另一套」。
+ */
+const selectedQuestions = computed(() =>
+  orderQuestions(baseSelectedQuestions.value, orderMode.value, randomIds.value)
+)
+
+const orderHint = computed(() => {
+  switch (orderMode.value) {
+    case 'id':
+      return '按题目 ID 从小到大排列；题号、图片宽度与导出顺序都跟随列表。'
+    case 'type':
+      return '按题型分组（单选 → 多选 → 填空 → …），同题型内保持原顺序。'
+    case 'random':
+      return '随机顺序已固定，界面与导出完全一致；可点「重新随机」再洗一次。'
+    default:
+      return '列表顺序就是导出顺序，拖动手柄或点上/下移即可调整。'
+  }
+})
+
+/** 顶部展示前几题的最终顺序，便于快速确认 */
+const orderPreview = computed(() => {
+  const ids = selectedQuestions.value.map((q) => `#${q.id}`)
+  return ids.length > 8 ? `${ids.slice(0, 8).join(' → ')} → …` : ids.join(' → ')
+})
+
+function setOrderMode(mode: QuestionOrderMode): void {
+  orderMode.value = mode
+}
+
+function onOrderModeChange(event: Event): void {
+  setOrderMode((event.target as HTMLSelectElement).value as QuestionOrderMode)
+}
+
+/** 手动调整顺序会切回自定义，保证拖出来的顺序能原样导出 */
+function commitManualOrder(ids: number[]): void {
+  orderMode.value = 'custom'
+  ui.exportIds = ids
+}
+
+function refreshRandomOrder(): void {
+  syncRandomOrder(true)
+  toast('已重新随机排列，导出将使用当前顺序', 'success', 2200)
+}
 
 const libraryQuestions = computed(() => {
   const kw = libraryKeyword.value.trim().toLowerCase()
@@ -81,10 +161,86 @@ const libraryQuestions = computed(() => {
     .slice(0, 80)
 })
 
-const missingQuestions = computed(() => selectedQuestions.value.filter((q) => !q.answer.trim()))
+const missingQuestions = computed(() => selectedQuestions.value.filter((q) => !hasAnswerContent(q)))
 const missingContentQuestions = computed(() => selectedQuestions.value.filter((q) => !hasContentDoc(q.content)))
+/** 是否所有题都已有题目文档（用于文案提示，不影响「原图导出」是否可选） */
+const allRecognized = computed(
+  () => selectedQuestions.value.length > 0 && missingContentQuestions.value.length === 0
+)
+/** 「原图导出」模式：始终可选，与题目是否已识别无关 */
+const forceImageMode = computed(() => options.contentMode === 'image')
+/** 原图模式下每道有原图的题都能调宽度；自动模式下只有未识别的图片题可调 */
+const imageQuestions = computed(() =>
+  selectedQuestions.value.filter((q) => (forceImageMode.value ? !!q.image : !hasContentDoc(q.content)))
+)
+/** 原图模式下是否每题都有原图可导出（没有原图的题会退回排版内容） */
+const noImageQuestions = computed(() =>
+  forceImageMode.value ? selectedQuestions.value.filter((q) => !q.image) : []
+)
 const contentBusy = computed(() => contentBusyId.value != null || contentGeneratingAll.value)
 const totalQuestions = computed(() => state.questions.length)
+
+/** 图片宽度比例的待落盘队列：滑块拖动时先改内存保证实时反馈，停止后再写盘 */
+const pendingScaleIds = new Set<number>()
+let scaleTimer: ReturnType<typeof setTimeout> | undefined
+
+function scheduleScaleSave(): void {
+  if (scaleTimer) clearTimeout(scaleTimer)
+  scaleTimer = setTimeout(() => {
+    scaleTimer = undefined
+    void flushScales()
+  }, 350)
+}
+
+async function flushScales(): Promise<void> {
+  if (scaleTimer) {
+    clearTimeout(scaleTimer)
+    scaleTimer = undefined
+  }
+  if (!pendingScaleIds.size) return
+  const ids = Array.from(pendingScaleIds)
+  pendingScaleIds.clear()
+  for (const id of ids) {
+    const question = state.questions.find((q) => q.id === id)
+    if (!question) continue
+    await updateQuestion(id, { image_scale: question.image_scale })
+  }
+}
+
+function setScale(question: Question, value: number | null): void {
+  const index = state.questions.findIndex((q) => q.id === question.id)
+  if (index < 0) return
+  state.questions[index].image_scale = normalizeImageScale(value) ?? undefined
+  pendingScaleIds.add(question.id)
+  scheduleScaleSave()
+}
+
+/** 批量把图片题设为统一宽度：value 为 null 表示恢复「自动」 */
+function applyScaleToImageQuestions(value: number | null): void {
+  const targets = imageQuestions.value
+  if (!targets.length) {
+    toast(
+      forceImageMode.value
+        ? '选中的题目都没有原图，无法调整图片宽度'
+        : '选中的题目都已生成题目文档，导出时按排版内容显示，无需调整图片大小',
+      'info',
+      3200
+    )
+    return
+  }
+  for (const question of targets) {
+    const index = state.questions.findIndex((q) => q.id === question.id)
+    if (index < 0) continue
+    state.questions[index].image_scale = normalizeImageScale(value) ?? undefined
+    pendingScaleIds.add(question.id)
+  }
+  scheduleScaleSave()
+  toast(
+    value == null ? `已把 ${targets.length} 道图片题恢复为自动尺寸` : `已把 ${targets.length} 道图片题设为铺满内容宽度`,
+    'success',
+    2600
+  )
+}
 
 const defaultTitle = computed(() => {
   const papers = new Set(selectedQuestions.value.map((q) => q.paper_id))
@@ -152,12 +308,13 @@ function clearAll() {
 }
 
 function move(index: number, delta: number) {
+  const ids = selectedQuestions.value.map((q) => q.id)
   const target = index + delta
-  if (target < 0 || target >= ui.exportIds.length) return
-  const list = [...ui.exportIds]
-  const [item] = list.splice(index, 1)
-  list.splice(target, 0, item)
-  ui.exportIds = list
+  if (target < 0 || target >= ids.length) return
+  const [item] = ids.splice(index, 1)
+  ids.splice(target, 0, item)
+  // 在按 ID/题型/随机模式下点上下移：以当前可见顺序为基准切回自定义，所见即所得
+  commitManualOrder(ids)
 }
 
 function onDragStart(index: number) {
@@ -169,10 +326,10 @@ function onDrop(index: number) {
     dragIndex.value = null
     return
   }
-  const list = [...ui.exportIds]
-  const [item] = list.splice(dragIndex.value, 1)
-  list.splice(index, 0, item)
-  ui.exportIds = list
+  const ids = selectedQuestions.value.map((q) => q.id)
+  const [item] = ids.splice(dragIndex.value, 1)
+  ids.splice(index, 0, item)
+  commitManualOrder(ids)
   dragIndex.value = null
 }
 
@@ -181,7 +338,8 @@ async function doExport() {
     toast('请先选择需要导出的题目', 'warning')
     return
   }
-  if (format.value !== 'zip' && missingContentQuestions.value.length) {
+  // 选了「原图导出」就不存在「缺题目文档」问题，直接导；自动模式才提示补识别
+  if (format.value !== 'zip' && !forceImageMode.value && missingContentQuestions.value.length) {
     contentMissingOpen.value = true
     return
   }
@@ -191,6 +349,7 @@ async function doExport() {
 async function runExport(list: Question[]) {
   exporting.value = true
   exportingLabel.value = '正在生成排版…'
+  await flushScales()
   try {
     const finalOptions: ExportOptions = {
       ...options,
@@ -266,16 +425,24 @@ async function generateAllContent() {
   }
 }
 
-async function exportWithAvailableContent() {
-  const list = selectedQuestions.value.filter((q) => hasContentDoc(q.content))
-  if (!list.length) {
-    toast('没有已生成题目文档的题目可导出', 'warning')
-    return
-  }
-  const skipped = selectedQuestions.value.length - list.length
+async function exportAsImage() {
   contentMissingOpen.value = false
-  if (skipped) toast(`已跳过 ${skipped} 道未生成题目文档的题`, 'warning', 4200)
-  await runExport(list)
+  // 弹窗里的「按原图导出全部」= 切到原图模式再导，已识别的题同样按原图，语义与按钮一致
+  options.contentMode = 'image'
+  await runExport(selectedQuestions.value)
+}
+
+/** 切换题目内容来源：「原图导出」任何时候都可选，不受是否已识别影响 */
+function setContentMode(mode: 'auto' | 'image') {
+  if (options.contentMode === mode) return
+  options.contentMode = mode
+  if (mode === 'image') {
+    // 已全部识别时仍允许导原图，这里只提示一句，不做任何禁用
+    const recognized = selectedQuestions.value.length - missingContentQuestions.value.length
+    if (recognized > 0) {
+      toast(`${recognized} 道已识别的题也将按原图导出`, 'info', 3000)
+    }
+  }
 }
 
 </script>
@@ -327,8 +494,19 @@ async function exportWithAvailableContent() {
 
         <template v-else>
           <div class="selected-head">
-            <div class="hint">拖动左侧手柄可调整题目顺序，导出时按此顺序编号。</div>
-            <div class="hint">共 {{ selectedQuestions.length }} 题</div>
+            <div class="hint">
+              拖动左侧手柄或点右侧上下移调整顺序（会切到「自定义」）；图片题可拖「宽」滑块拉大拉小（100% 即铺满）。
+            </div>
+            <div class="head-actions">
+              <span class="badge badge-indigo">{{ ORDER_MODES.find((item) => item.key === orderMode)?.label }}</span>
+              <template v-if="imageQuestions.length">
+                <button class="btn btn-ghost btn-sm" title="把所有图片题设为铺满内容宽度" @click="applyScaleToImageQuestions(1)">
+                  图片统一铺满
+                </button>
+                <button class="btn btn-ghost btn-sm" title="恢复按原图尺寸显示" @click="applyScaleToImageQuestions(null)">恢复自动</button>
+              </template>
+              <span class="hint">共 {{ selectedQuestions.length }} 题</span>
+            </div>
           </div>
           <div class="selected-list">
             <div
@@ -346,13 +524,21 @@ async function exportWithAvailableContent() {
               <div class="order-badge">{{ index + 1 }}</div>
               <div class="thumb"><img v-if="q.image" :src="q.image" loading="lazy" /></div>
               <div style="flex: 1; min-width: 0">
-                <div class="row-text">{{ q.text || '（暂无题干文字，可在题库中生成题目文档）' }}</div>
+                <div class="row-text">{{ q.text || '（图片题 · 导出按原图排版）' }}</div>
                 <div class="row-meta">
                   <span class="badge badge-gray">{{ q.question_type }}</span>
+                  <span class="hint" style="font-size: 11px">ID {{ q.id }}</span>
                   <span class="hint" style="font-size: 11px">难度 {{ q.difficulty }}</span>
                   <span v-if="q.knowledge.length" class="hint" style="font-size: 11px">· {{ q.knowledge.slice(0, 2).join(' / ') }}</span>
                   <span class="hint" style="font-size: 11px">· {{ paperOf(q)?.title }}</span>
                 </div>
+              </div>
+              <div v-if="forceImageMode ? !!q.image : !hasContentDoc(q.content)" class="row-size" @dragstart.stop.prevent>
+                <span class="size-cap">宽</span>
+                <ImageSizeControl :model-value="q.image_scale" @update:model-value="setScale(q, $event)" />
+              </div>
+              <div v-else class="row-size is-skipped" title="该题已生成题目文档，导出时按排版内容显示，图片宽度不影响结果">
+                按文档排版
               </div>
               <div class="row-actions">
                 <button class="btn btn-ghost btn-icon" title="上移" :disabled="index === 0" @click="move(index, -1)"><ChevronUp :size="14" /></button>
@@ -383,6 +569,43 @@ async function exportWithAvailableContent() {
           <span v-if="format === item.key" class="format-check"><Check :size="13" /></span>
         </button>
       </div>
+
+      <div class="divider" />
+
+      <div class="section-title" style="margin-bottom: 8px">题目内容</div>
+      <div class="mode-list">
+        <button class="mode-card" :class="{ active: !forceImageMode }" @click="setContentMode('auto')">
+          <div class="mode-icon"><FileText :size="15" /></div>
+          <div style="flex: 1; min-width: 0">
+            <div class="mode-title">按题目文档排版</div>
+            <div class="mode-desc">已识别的题重排版，未识别的题自动用原图</div>
+          </div>
+          <span v-if="!forceImageMode" class="format-check"><Check :size="12" /></span>
+        </button>
+        <button class="mode-card" :class="{ active: forceImageMode }" @click="setContentMode('image')">
+          <div class="mode-icon"><ScanLine :size="15" /></div>
+          <div style="flex: 1; min-width: 0">
+            <div class="mode-title">原图导出</div>
+            <div class="mode-desc">全部题目按截图原样导出，不论是否已识别</div>
+          </div>
+          <span v-if="forceImageMode" class="format-check"><Check :size="12" /></span>
+        </button>
+      </div>
+      <div class="hint" style="margin-top: 6px; line-height: 1.6">
+        原图导出始终可用：即使题目已识别，选它也只输出原图。
+      </div>
+
+      <div class="divider" />
+
+      <div class="section-title" style="margin-bottom: 8px">题目顺序</div>
+      <div class="order-row">
+        <select class="select" :value="orderMode" @change="onOrderModeChange">
+          <option v-for="item in ORDER_MODES" :key="item.key" :value="item.key">{{ item.label }}</option>
+        </select>
+        <button v-if="orderMode === 'random'" class="btn btn-sm" @click="refreshRandomOrder">重新随机</button>
+      </div>
+      <div class="hint" style="margin-top: 6px; line-height: 1.6">{{ orderHint }}</div>
+      <div v-if="selectedQuestions.length" class="order-preview" :title="orderPreview">{{ orderPreview }}</div>
 
       <div class="divider" />
 
@@ -448,8 +671,16 @@ async function exportWithAvailableContent() {
       </button>
       <div v-if="exporting" class="hint" style="text-align: center; margin-top: 8px">{{ exportingLabel }}</div>
 
-      <div v-if="format !== 'zip' && missingContentQuestions.length" class="export-warning">
-        <AlertTriangle :size="13" /> {{ missingContentQuestions.length }} 道题尚未生成题目文档，导出前需生成或跳过。
+      <div v-if="format !== 'zip' && !forceImageMode && missingContentQuestions.length" class="export-warning">
+        <AlertTriangle :size="13" /> {{ missingContentQuestions.length }} 道题为图片题，将按原图排版导出。
+      </div>
+
+      <div v-if="format !== 'zip' && forceImageMode" class="export-warning is-info">
+        <ScanLine :size="13" /> 已选原图导出：{{ selectedQuestions.length }} 道题全部按原图输出{{ allRecognized ? '（含已识别的题）' : '' }}。
+      </div>
+
+      <div v-if="forceImageMode && noImageQuestions.length" class="export-warning">
+        <AlertTriangle :size="13" /> {{ noImageQuestions.length }} 道题没有原图，将退回按题目文档排版。
       </div>
 
       <div v-if="selectedQuestions.length > 100" class="export-warning">
@@ -457,7 +688,13 @@ async function exportWithAvailableContent() {
       </div>
 
       <div class="hint" style="margin-top: 12px; line-height: 1.7">
-        导出说明：PDF / Word / PPT 按「题目文档」的结构化内容重新排版，ZIP 仍导出题目原图。点击导出会弹出保存位置选择窗口。
+        <template v-if="forceImageMode">
+          导出说明：当前为「原图导出」，所有题目按截图原样输出，不使用已识别的排版内容；图片宽度按右侧「宽」比例控制（100% 即铺满内容宽度）。若想用识别后的清晰排版，把上面切回「按题目文档排版」即可。
+        </template>
+        <template v-else>
+          导出说明：PDF / Word / PPT 按「题目文档」的结构化内容重新排版，ZIP 始终导出题目原图。未识别的图片题按原图尺寸或右侧「宽」比例导出；想全部出原图可直接选「原图导出」。
+        </template>
+        点击导出会弹出保存位置选择窗口。
       </div>
     </aside>
   </div>
@@ -479,7 +716,7 @@ async function exportWithAvailableContent() {
           </button>
           <div style="flex: 1; min-width: 0">
             <div class="missing-text">{{ q.text || '（暂无题干文字）' }}</div>
-            <div class="hint" style="font-size: 11px">{{ q.question_type }} · {{ paperOf(q)?.title }}</div>
+            <div class="hint" style="font-size: 11px">{{ q.question_type }} · {{ paperOf(q)?.title || '截图速存' }}</div>
           </div>
           <button class="btn btn-sm" @click="goToQuestion(q)">
             <ArrowRight :size="12" /> 去查看
@@ -496,8 +733,8 @@ async function exportWithAvailableContent() {
 
   <AppModal v-if="contentMissingOpen" title="有题目还没有生成题目文档" :width="720" @close="contentMissingOpen = false">
     <template #description>
-      已勾选 {{ selectedQuestions.length }} 道题，其中 {{ missingContentQuestions.length }} 道还没有 AI 识别的题目文档。PDF / Word / PPT
-      需要基于题目文档排版，可在下方直接生成，或跳过这些题继续导出。
+      已勾选 {{ selectedQuestions.length }} 道题，其中 {{ missingContentQuestions.length }} 道是图片题或还没有 AI 识别的题目文档。
+      可以点「按原图导出全部」直接把全部题目按原图导出（已识别的题也出原图），或先在下方生成题目文档再回来按排版导出。
     </template>
 
     <div v-if="missingContentQuestions.length" class="content-missing-toolbar">
@@ -523,8 +760,8 @@ async function exportWithAvailableContent() {
             <img v-if="q.image" :src="q.image" loading="lazy" />
           </button>
           <div style="flex: 1; min-width: 0">
-            <div class="missing-text">{{ q.text || '（暂无题干文字，建议先在题库生成题目文档）' }}</div>
-            <div class="hint" style="font-size: 11px">{{ q.question_type }} · {{ paperOf(q)?.title }}</div>
+            <div class="missing-text">{{ q.text || '（图片题，导出时按原图排版）' }}</div>
+            <div class="hint" style="font-size: 11px">{{ q.question_type }} · {{ paperOf(q)?.title || '截图速存' }}</div>
             <div v-if="contentErrors[q.id]" class="content-missing-error">{{ contentErrors[q.id] }}</div>
           </div>
           <button class="btn btn-sm" :disabled="contentBusy || !q.image" @click="generateContent(q)">
@@ -538,8 +775,8 @@ async function exportWithAvailableContent() {
 
     <template #actions>
       <button class="btn" @click="contentMissingOpen = false">取消</button>
-      <button class="btn btn-primary" :disabled="contentBusy" @click="exportWithAvailableContent">
-        {{ missingContentQuestions.length ? `跳过 ${missingContentQuestions.length} 道并导出` : '继续导出' }}
+      <button class="btn btn-primary" :disabled="contentBusy" @click="exportAsImage">
+        按原图导出全部
       </button>
     </template>
   </AppModal>
@@ -613,6 +850,57 @@ async function exportWithAvailableContent() {
   justify-content: space-between;
   margin-bottom: 10px;
   padding: 0 2px;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.head-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.row-size {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  cursor: default;
+}
+.size-cap {
+  font-size: 10.5px;
+  color: var(--text-3);
+  flex-shrink: 0;
+}
+.row-size.is-skipped {
+  font-size: 10.5px;
+  color: var(--text-3);
+  background: #f7f8fc;
+  border: 1px dashed #e2e5f0;
+  border-radius: 6px;
+  padding: 2px 6px;
+  white-space: nowrap;
+}
+.order-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.order-row .select {
+  flex: 1;
+  min-width: 0;
+}
+.order-preview {
+  margin-top: 6px;
+  padding: 5px 8px;
+  border: 1px dashed #dcd9fb;
+  border-radius: 6px;
+  background: #f8f7ff;
+  color: #4338ca;
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .selected-list {
   display: flex;
@@ -763,6 +1051,61 @@ async function exportWithAvailableContent() {
   border-radius: 8px;
   font-size: 11.5px;
   color: #92400e;
+}
+.export-warning.is-info {
+  background: #eef2ff;
+  border-color: #dcd9fb;
+  color: #4338ca;
+}
+/* 题目内容二选一：与格式卡同款风格，尺寸更紧凑 */
+.mode-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mode-card {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  text-align: left;
+  border: 1px solid var(--border);
+  background: #fff;
+  border-radius: 9px;
+  padding: 7px 9px;
+  transition: all 0.15s;
+}
+.mode-card:hover {
+  border-color: #c9cdf5;
+  background: #fafbff;
+}
+.mode-card.active {
+  border-color: #8b84f2;
+  background: #f6f5ff;
+  box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.1);
+}
+.mode-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  background: #f1f3fa;
+  color: #5a6478;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.mode-card.active .mode-icon {
+  background: #e6e4ff;
+  color: #4f46e5;
+}
+.mode-title {
+  font-size: 12px;
+  font-weight: 600;
+}
+.mode-desc {
+  font-size: 10.5px;
+  color: var(--text-3);
+  margin-top: 1px;
+  line-height: 1.4;
 }
 .search-box {
   position: relative;

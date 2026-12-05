@@ -6,9 +6,11 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  ClipboardPaste,
   Filter,
   Loader2,
   Maximize2,
+  Play,
   RotateCcw,
   Save,
   Search,
@@ -21,15 +23,22 @@ import {
 import AppModal from '../components/AppModal.vue'
 import ContentEditor from '../components/ContentEditor.vue'
 import QuestionPaperView from '../components/QuestionPaperView.vue'
+import QuickShotDialog from '../components/QuickShotDialog.vue'
+import SubjectInput from '../components/SubjectInput.vue'
 import {
   addKnowledgePoint,
   batchLayout,
+  cadenceOf,
+  contextOfQuestion,
+  nextLessonDate,
   deleteQuestion,
   paperOf,
+  quickIndexOf,
   removePendingAnswer,
   state,
   ui,
   updateQuestion,
+  updateQuestions,
   type PendingAnswer
 } from '../store'
 import { toast } from '../composables/toast'
@@ -41,12 +50,15 @@ import {
   recognizeQuestionLayout,
   summarizeContent
 } from '../utils/layout'
-import { buildLayoutImage, buildRegionsImage } from '../utils/layoutImage'
+import { buildLayoutImage, cropRegionsImage } from '../utils/layoutImage'
 import { requestStopBatchRecognition, startBatchRecognition } from '../utils/batchRecognition'
 import { mergeContinuationLines } from '../utils/reflow'
-import { answerTag, questionTag } from '../utils/label'
+import { nextReview, reviewForMastery, todayKey } from '../utils/practice'
+import { answerTag, questionTag, quickTag, subjectName } from '../utils/label'
+import { answerSourceLabel, hasAnswerContent, isImageOnlyAnswer } from '../utils/answer'
 import { compressImage } from '../utils/image'
-import { DIFFICULTY_LABELS, QUESTION_TYPES, TYPE_BADGE_CLASS, GRADES, type AnswerBlock, type ContentDoc, type Question } from '../types'
+import { invertIdSelection, selectAllIds, toggleIdSelection } from '../utils/selection'
+import { COMMON_SUBJECTS, DIFFICULTY_LABELS, MASTERY_META, QUESTION_TYPES, TYPE_BADGE_CLASS, GRADES, DEFAULT_ERROR_TAGS, type AnswerBlock, type AttemptResult, type ContentDoc, type Mastery, type Question } from '../types'
 
 const keyword = ref(ui.bankKeyword || '')
 const filterSubject = ref('')
@@ -56,6 +68,11 @@ const filterType = ref('')
 const filterDifficulty = ref('')
 const filterKnowledge = ref('')
 const filterPaper = ref('')
+/** 默认只看当前学员；选「全部学员」可跨学员检索 */
+const filterStudent = ref(ui.activeStudentId == null ? '' : String(ui.activeStudentId))
+const filterErrorTag = ref('')
+const filterMastery = ref('')
+const filterDetached = ref(false)
 const sortBy = ref<'order' | 'new' | 'difficulty'>('order')
 
 const pageIndex = ref(1)
@@ -70,7 +87,18 @@ const answerPickBusy = ref(false)
 const answerPickStep = ref('')
 const answerPickError = ref('')
 const answerOverwriteTarget = ref<Question | null>(null)
+/** 覆盖确认弹窗要执行的动作：识别后覆盖 / 只存图覆盖 */
+const answerOverwriteMode = ref<'recognize' | 'image'>('recognize')
 const pendingDelete = ref<Question | null>(null)
+/** 本课批量判定面板 */
+const lessonJudgeOpen = ref(false)
+const judging = ref(false)
+
+/** 批量设置科目的面板与草稿值 */
+const subjectModal = ref(false)
+const bulkSubject = ref('')
+/** 右侧属性面板的科目输入草稿：输入过程中不回写题库，失焦/回车才落盘 */
+const subjectDraft = ref('')
 const imagePreview = ref('')
 const layoutBusy = ref(false)
 const layoutStatus = ref('')
@@ -79,6 +107,7 @@ const pendingBatch = ref(false)
 const batchKnowledge = ref(false)
 const batchAnalysis = ref(false)
 const paperOpen = ref(false)
+const quickOpen = ref(false)
 let suppressDirty = false
 
 const activePaper = computed(() => (draft.value ? paperOf(draft.value) : undefined))
@@ -137,42 +166,98 @@ watch(keyword, (value) => {
   pageIndex.value = 1
 })
 
+// 在「学员」页切换学员后，题库筛选跟着走，避免列表与顶栏数字对不上
+watch(
+  () => ui.activeStudentId,
+  (id) => {
+    filterStudent.value = id == null ? '' : String(id)
+    pageIndex.value = 1
+  }
+)
+
 watch(
   () => [ui.pendingAnswers.length, ui.activePendingAnswerId] as const,
   () => {
     answerPickTargetId.value = null
     validatePendingAnswer()
+    // 进入选择态时收起题目文档，避免遮住底部操作栏
+    if (ui.activePendingAnswerId != null) paperOpen.value = false
   }
 )
 
-const years = computed(() => Array.from(new Set(state.papers.map((p) => p.year))).sort((a, b) => b - a))
+/** 筛选项全部从题目快照派生 —— 删掉试卷后，这些选项依然完整 */
+const years = computed(() =>
+  Array.from(new Set(state.questions.map((q) => contextOfQuestion(q).exam_date.slice(0, 4)).filter(Boolean))).sort((a, b) =>
+    b.localeCompare(a)
+  )
+)
 const subjectOptions = computed(() =>
-  Array.from(new Set(state.papers.map((p) => p.subject.trim()).filter(Boolean))).sort((a, b) => a.localeCompare(b, 'zh-CN'))
+  Array.from(new Set(state.questions.map((q) => contextOfQuestion(q).subject.trim()).filter(Boolean))).sort((a, b) =>
+    a.localeCompare(b, 'zh-CN')
+  )
+)
+/** 科目输入建议：常用学科 + 学员报读科目 + 已有题目的学科（已用过的排前面） */
+const subjectCandidates = computed(() =>
+  Array.from(
+    new Set(
+      [
+        ...subjectOptions.value,
+        ...state.students.flatMap((s) => s.subjects ?? []),
+        ...COMMON_SUBJECTS
+      ]
+        .map((item) => item.trim())
+        .filter(Boolean)
+    )
+  )
 )
 const gradeOptions = computed(() => {
   const rank = (grade: string) => {
     const index = GRADES.indexOf(grade)
     return index === -1 ? GRADES.length : index
   }
-  return Array.from(new Set(state.papers.map((p) => p.grade.trim()).filter(Boolean))).sort(
+  return Array.from(new Set(state.questions.map((q) => contextOfQuestion(q).grade.trim()).filter(Boolean))).sort(
     (a, b) => rank(a) - rank(b) || a.localeCompare(b, 'zh-CN')
   )
 })
 const knowledgeOptions = computed(() => Array.from(new Set(state.questions.flatMap((q) => q.knowledge))).sort((a, b) => a.localeCompare(b, 'zh-CN')))
+const errorTagOptions = computed(() => {
+  const used = state.questions.flatMap((q) => q.error_tags ?? [])
+  return Array.from(new Set([...DEFAULT_ERROR_TAGS, ...used]))
+})
+const studentOptions = computed(() => state.students)
 
 const filtered = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
   const list = state.questions.filter((q) => {
-    const paper = paperOf(q)
-    if (filterSubject.value && (paper?.subject ?? '').trim() !== filterSubject.value) return false
-    if (filterGrade.value && (paper?.grade ?? '').trim() !== filterGrade.value) return false
-    if (filterYear.value && String(paper?.year) !== filterYear.value) return false
-    if (filterPaper.value && String(q.paper_id) !== filterPaper.value) return false
+    const ctx = contextOfQuestion(q)
+    if (filterStudent.value && String(q.student_id ?? '') !== filterStudent.value) return false
+    if (filterSubject.value && ctx.subject.trim() !== filterSubject.value) return false
+    if (filterGrade.value && ctx.grade.trim() !== filterGrade.value) return false
+    if (filterYear.value && !ctx.exam_date.startsWith(filterYear.value)) return false
+    if (filterPaper.value) {
+      if (filterPaper.value === 'detached') {
+        if (q.paper_id != null) return false
+      } else if (String(q.paper_id) !== filterPaper.value) {
+        return false
+      }
+    }
+    if (filterDetached.value && q.paper_id != null) return false
     if (filterType.value && q.question_type !== filterType.value) return false
     if (filterDifficulty.value && String(q.difficulty) !== filterDifficulty.value) return false
     if (filterKnowledge.value && !q.knowledge.includes(filterKnowledge.value)) return false
+    if (filterErrorTag.value && !(q.error_tags ?? []).includes(filterErrorTag.value)) return false
+    if (filterMastery.value && String(q.mastery) !== filterMastery.value) return false
     if (kw) {
-      const haystack = [q.text, q.answer, q.question_type, q.knowledge.join(' '), paper?.title ?? '', paper?.subject ?? '']
+      const haystack = [
+        q.text,
+        q.answer,
+        q.question_type,
+        q.knowledge.join(' '),
+        (q.error_tags ?? []).join(' '),
+        ctx.paper_title,
+        ctx.subject,
+        ctx.student_name
+      ]
         .join(' ')
         .toLowerCase()
       if (!haystack.includes(kw)) return false
@@ -188,7 +273,20 @@ const totalPages = computed(() => Math.max(1, Math.ceil(filtered.value.length / 
 const paged = computed(() => filtered.value.slice((pageIndex.value - 1) * pageSize, pageIndex.value * pageSize))
 const hasFilters = computed(
   () =>
-    !!(keyword.value || filterSubject.value || filterGrade.value || filterYear.value || filterType.value || filterDifficulty.value || filterKnowledge.value || filterPaper.value)
+    !!(
+      keyword.value ||
+      filterSubject.value ||
+      filterGrade.value ||
+      filterYear.value ||
+      filterType.value ||
+      filterDifficulty.value ||
+      filterKnowledge.value ||
+      filterPaper.value ||
+      filterStudent.value ||
+      filterErrorTag.value ||
+      filterMastery.value ||
+      filterDetached.value
+    )
 )
 const unrecognizedQuestions = computed(() => filtered.value.filter((q) => !hasContentDoc(q.content)))
 
@@ -225,9 +323,175 @@ function questionIndexInPaper(question: Question): number {
   return state.questions.filter((q) => q.paper_id === question.paper_id).findIndex((q) => q.id === question.id) + 1
 }
 
-/** 题目编号：学科 + 该试卷内序号，如「物理3」 */
+/** 题目编号：有试卷时用「学科 + 卷内序号」，独立错题用「学科·独N」，截图速存用「学科·速N」（无学科时退回「速存N」） */
 function questionLabelOf(question: Question): string {
-  return questionTag(paperOf(question)?.subject, questionIndexInPaper(question))
+  const ctx = contextOfQuestion(question)
+  const paper = paperOf(question)
+  if (paper) return questionTag(ctx.subject, questionIndexInPaper(question))
+  const index = Math.max(1, quickIndexOf(question))
+  if (ctx.paper_title) return `${subjectName(ctx.subject)}·独${index}`
+  if (ctx.subject.trim()) return `${subjectName(ctx.subject)}·速${index}`
+  return quickTag(index)
+}
+
+/** 卡片底部来源行：学员 · 试卷 · 独立错题 */
+function sourceLine(question: Question): string {
+  const ctx = contextOfQuestion(question)
+  const parts = [ctx.student_name, ctx.paper_title || (question.paper_id == null ? '独立错题' : '')]
+  return parts.filter(Boolean).join(' · ') || '未指定来源'
+}
+
+/** 批量把选中的题标为已掌握（同时退出复习队列） */
+async function markMastered() {
+  if (!ui.exportIds.length) return
+  await updateQuestions(ui.exportIds, { mastery: 2 as Mastery, review: undefined })
+  toast(`已把 ${ui.exportIds.length} 道题标记为已掌握`, 'success', 2600)
+}
+
+/**
+ * 本课批量判定：对选中题目统一给「会了 / 半会 / 不会」，
+ * 掌握度与下次复查时间按当前课次节奏推进；不写作答记录，不影响练习正确率。
+ */
+async function judgeSelected(result: AttemptResult): Promise<void> {
+  const ids = [...ui.exportIds]
+  if (!ids.length) return
+  judging.value = true
+  let updated = 0
+  let skipped = 0
+  try {
+    for (const id of ids) {
+      const question = state.questions.find((q) => q.id === id)
+      if (!question) continue
+      // 已经结案（无复查计划）的题，判「会了」不必重新开一轮
+      if (result === 'right' && !question.review) {
+        skipped += 1
+        continue
+      }
+      const outcome = nextReview(question.review, result, cadenceOf(), todayKey(), nextLessonDate(question.student_id))
+      await updateQuestion(id, {
+        mastery: outcome.mastery,
+        review: outcome.review,
+        wrong_count: (question.wrong_count || 0) + outcome.wrong_delta,
+        last_wrong_at: result === 'right' ? question.last_wrong_at : todayKey()
+      })
+      updated += 1
+    }
+    lessonJudgeOpen.value = false
+    const tail = skipped ? `，${skipped} 道已结案未改动` : ''
+    toast(`已判定 ${updated} 道题${tail}`, 'success', 3000)
+  } finally {
+    judging.value = false
+  }
+}
+
+/** 批量打错因标签 */
+async function tagSelected(tag: string) {
+  if (!ui.exportIds.length) {
+    toast('请先勾选题目', 'warning')
+    return
+  }
+  for (const id of ui.exportIds) {
+    const question = state.questions.find((q) => q.id === id)
+    if (!question) continue
+    if (question.error_tags.includes(tag)) continue
+    await updateQuestion(id, { error_tags: [...question.error_tags, tag] })
+  }
+  toast(`已给 ${ui.exportIds.length} 道题打上「${tag}」`, 'success', 2600)
+}
+
+/** 切换掌握度：标记已掌握时同时退出复习队列，改回未掌握则重新排到今天 */
+async function setMastery(level: Mastery) {
+  const question = draft.value
+  if (!question) return
+  question.mastery = level
+  await updateQuestion(question.id, { mastery: level, review: reviewForMastery(level, cadenceOf(), todayKey(), nextLessonDate(question.student_id)) })
+  toast(`已标记为「${MASTERY_META[level].label}」`, 'success', 2000)
+}
+
+/** 给当前题目增删一个错因标签 */
+async function toggleErrorTag(tag: string) {
+  const question = draft.value
+  if (!question) return
+  const next = question.error_tags.includes(tag)
+    ? question.error_tags.filter((item) => item !== tag)
+    : [...question.error_tags, tag]
+  question.error_tags = next
+  await updateQuestion(question.id, { error_tags: next })
+}
+
+/** 批量打错因：下拉选完立刻执行并复位 */
+async function onBulkTag(event: Event) {
+  const select = event.target as HTMLSelectElement
+  const tag = select.value
+  select.value = ''
+  if (!tag) return
+  await tagSelected(tag)
+}
+
+/** 打开批量设科目面板，预填第一道选中题的科目方便微调 */
+function openSubjectModal() {
+  if (!ui.exportIds.length) {
+    toast('请先勾选题目', 'warning')
+    return
+  }
+  const first = state.questions.find((q) => q.id === ui.exportIds[0])
+  bulkSubject.value = first ? contextOfQuestion(first).subject : ''
+  subjectModal.value = true
+}
+
+/** 把当前编辑中的题目拉回最新状态，避免右侧属性面板显示旧科目 */
+function refreshDraftSource(ids: number[]): void {
+  const current = draft.value
+  if (!current || !ids.includes(current.id)) return
+  const fresh = state.questions.find((q) => q.id === current.id)
+  if (!fresh) return
+  current.source = { ...fresh.source }
+  subjectDraft.value = fresh.source.subject
+}
+
+/**
+ * 批量设置科目：只改所选题目自身的来源快照，不影响所属试卷与其他同卷题目。
+ * 传入空字符串表示清除科目（回到「未设学科」）。
+ */
+async function applySubjectToSelected(subject: string): Promise<void> {
+  const ids = [...ui.exportIds]
+  if (!ids.length) return
+  const value = subject.trim()
+  let changed = 0
+  for (const id of ids) {
+    const question = state.questions.find((q) => q.id === id)
+    if (!question) continue
+    const ctx = contextOfQuestion(question)
+    if (ctx.subject.trim() === value) continue
+    // 先补齐来源快照再改科目：即使之后试卷被删，科目与分类也不会丢
+    await updateQuestion(id, { source: { ...ctx, subject: value } })
+    changed += 1
+  }
+  refreshDraftSource(ids)
+  subjectModal.value = false
+  if (!changed) {
+    toast('所选题目的科目没有变化', 'info', 2400)
+    return
+  }
+  toast(
+    value ? `已把 ${changed} 道题的科目设为「${value}」` : `已清除 ${changed} 道题的科目`,
+    'success',
+    2800
+  )
+}
+
+/** 单题改科目：改完即落盘，不需要再点保存 */
+async function onSubjectCommit(value: string): Promise<void> {
+  const question = draft.value
+  if (!question) return
+  const subject = value.trim()
+  const ctx = contextOfQuestion(question)
+  if (ctx.subject.trim() === subject) return
+  const source = { ...ctx, subject }
+  question.source = source
+  subjectDraft.value = subject
+  await updateQuestion(question.id, { source })
+  toast(subject ? `科目已设为「${subject}」` : '已清除该题科目', 'success', 2000)
 }
 
 function resetFilters() {
@@ -239,23 +503,53 @@ function resetFilters() {
   filterDifficulty.value = ''
   filterKnowledge.value = ''
   filterPaper.value = ''
+  filterStudent.value = ''
+  filterErrorTag.value = ''
+  filterMastery.value = ''
+  filterDetached.value = false
   sortBy.value = 'order'
   pageIndex.value = 1
 }
 
 function toggleSelect(id: number) {
-  ui.exportIds = ui.exportIds.includes(id) ? ui.exportIds.filter((x) => x !== id) : [...ui.exportIds, id]
+  ui.exportIds = toggleIdSelection(ui.exportIds, id)
 }
 
 function selectAllVisible() {
-  const ids = new Set(ui.exportIds)
-  filtered.value.forEach((q) => ids.add(q.id))
-  ui.exportIds = Array.from(ids)
+  ui.exportIds = selectAllIds(ui.exportIds, filtered.value.map((q) => q.id))
   toast(`已选中 ${ui.exportIds.length} 道题`, 'success', 1800)
+}
+
+/** 反选整个筛选结果（不只当前页）；筛选外的勾选保持不变 */
+function invertVisibleSelection() {
+  ui.exportIds = invertIdSelection(ui.exportIds, filtered.value.map((q) => q.id))
+  toast(`当前已选 ${ui.exportIds.length} 道题`, 'info', 1800)
 }
 
 function clearSelection() {
   ui.exportIds = []
+}
+
+/** 把题库勾选复制为复习清单；之后调整复习勾选不会改动导出清单 */
+function goReviewSelected() {
+  if (!ui.exportIds.length) {
+    toast('请先勾选需要复习的题目', 'warning')
+    return
+  }
+  // 复习按当前学员口径：在「全部学员」视图下勾了别人的题时不混入本次复习
+  const target = ui.activeStudentId
+  const picked = ui.exportIds.filter((id) => {
+    if (target == null) return true
+    return state.questions.find((question) => question.id === id)?.student_id === target
+  })
+  if (!picked.length) {
+    toast('勾选的题目不属于当前学员，请先切换学员或重新勾选', 'warning', 4200)
+    return
+  }
+  ui.reviewIds = [...picked]
+  const skipped = ui.exportIds.length - picked.length
+  if (skipped) toast(`已带入 ${picked.length} 道题，${skipped} 道不属于当前学员已忽略`, 'info', 3200)
+  ui.view = 'practice'
 }
 
 function goExport() {
@@ -282,6 +576,7 @@ async function openQuestion(question: Question) {
     content: question.content ? (JSON.parse(JSON.stringify(question.content)) as ContentDoc) : undefined,
     answerBlocks: question.answerBlocks ? (JSON.parse(JSON.stringify(question.answerBlocks)) as AnswerBlock[]) : undefined
   }
+  subjectDraft.value = contextOfQuestion(question).subject
   paperOpen.value = false
   await nextTick()
   suppressDirty = false
@@ -392,6 +687,7 @@ function exitAnswerPick() {
   answerPickStep.value = ''
   answerPickError.value = ''
   answerOverwriteTarget.value = null
+  answerOverwriteMode.value = 'recognize'
 }
 
 /** 待处理答案区域失效时移除该框并给出提示 */
@@ -424,6 +720,62 @@ function onQuestionCardClick(question: Question) {
   answerPickError.value = ''
 }
 
+/** 答案框在来源试卷内的编号，如「物理1答案」 */
+function pendingAnswerLabel(pending: PendingAnswer): string {
+  const subject = state.papers.find((p) => p.id === pending.paperId)?.subject
+  const no = ui.pendingAnswers.filter((item) => item.paperId === pending.paperId).findIndex((item) => item.id === pending.id) + 1
+  return answerTag(subject, no)
+}
+
+/** 答案写入成功后统一收尾：移除答案框、退出选择态、提示剩余数量 */
+function closePendingAnswer(pending: PendingAnswer, successMessage: string): void {
+  const label = pendingAnswerLabel(pending)
+  removePendingAnswer(pending.id)
+  exitAnswerPick()
+  const remains = ui.pendingAnswers.length
+  toast(remains ? `${successMessage}；已移除「${label}」，还有 ${remains} 个答案框待处理` : successMessage, 'success', 4600)
+}
+
+/**
+ * 取出答案框的原图。
+ * 优先用框选当下就裁好的图（pending.image），这样存图不依赖原始试卷是否还能打开；
+ * 缺失时才回退到按 region 重新渲染裁剪。
+ */
+async function resolvePendingAnswerImage(pending: PendingAnswer): Promise<string> {
+  if (pending.image) return pending.image
+  return await cropRegionsImage(pending.paperId, [pending.region])
+}
+
+/** 答案写入后，若题目文档正开着，把答案同步进编辑态，避免界面还显示旧答案 */
+function syncDraftAnswer(questionId: number): void {
+  // 有未保存的编辑时不覆盖，避免把用户正在写的内容直接冲掉
+  if (draft.value?.id !== questionId || dirty.value) return
+  const latest = state.questions.find((q) => q.id === questionId)
+  if (!latest) return
+  draft.value.answer = latest.answer
+  draft.value.answerBlocks = latest.answerBlocks ? (JSON.parse(JSON.stringify(latest.answerBlocks)) as AnswerBlock[]) : undefined
+  draft.value.answerImage = latest.answerImage
+  dirty.value = false
+}
+
+/** 仅存答案图：不调用 AI、不做识别，直接把框选区域的原图存成答案 */
+function startAnswerImageSave() {
+  if (answerPickBusy.value) return
+  const target = answerPickTarget.value
+  const pending = activePending.value
+  if (!target || !pending) {
+    toast('请先在题库中点击一道题目作为目标', 'warning')
+    return
+  }
+  answerPickError.value = ''
+  if (hasAnswerContent(target)) {
+    answerOverwriteMode.value = 'image'
+    answerOverwriteTarget.value = target
+    return
+  }
+  void runAnswerImageSave(target, pending)
+}
+
 function startAnswerFill() {
   if (answerPickBusy.value) return
   const target = answerPickTarget.value
@@ -434,10 +786,11 @@ function startAnswerFill() {
   }
   answerPickError.value = ''
   if (!state.settings.ai.apiKey.trim()) {
-    toast('请先在「设置」中填写 AI 接口与密钥', 'warning')
+    toast('「识别并填入」需要 AI 接口：请先在「设置」中填写密钥；也可直接点「仅存答案图」跳过识别', 'warning', 5200)
     return
   }
-  if (target.answer.trim()) {
+  if (hasAnswerContent(target)) {
+    answerOverwriteMode.value = 'recognize'
     answerOverwriteTarget.value = target
     return
   }
@@ -447,8 +800,41 @@ function startAnswerFill() {
 function confirmAnswerOverwrite() {
   const target = answerOverwriteTarget.value
   const pending = activePending.value
+  const mode = answerOverwriteMode.value
   answerOverwriteTarget.value = null
-  if (target && pending) void runAnswerFill(target, pending)
+  if (!target || !pending) {
+    exitAnswerPick()
+    return
+  }
+  if (mode === 'image') void runAnswerImageSave(target, pending)
+  else void runAnswerFill(target, pending)
+}
+
+async function runAnswerImageSave(target: Question, pending: PendingAnswer) {
+  answerPickBusy.value = true
+  answerPickError.value = ''
+  answerPickStep.value = '正在裁切答案区域原图…'
+  let step = '答案图裁剪'
+  try {
+    const rawImage = await resolvePendingAnswerImage(pending)
+    step = '答案图写入'
+    answerPickStep.value = '正在保存答案图片…'
+    const answerImage = await compressImage(rawImage).catch(() => rawImage)
+    if (!answerImage || !answerImage.startsWith('data:image/')) throw new Error('答案图片为空或格式异常，请回到「题目切割」重新框选')
+    // 只存图片答案：清掉原有文字与结构化块，否则导出时「有文字就盖掉图片」，用户看不到原图
+    await updateQuestion(target.id, { answer: '', answerBlocks: undefined, answerImage })
+    syncDraftAnswer(target.id)
+    closePendingAnswer(
+      pending,
+      `已保存「${questionLabelOf(target)}」的答案原图（未识别）；稍后可在题目文档中点「AI 识别」转成文字`
+    )
+  } catch (error) {
+    answerPickError.value = `${step}失败：${(error as Error).message || '未知错误'}`
+    toast(answerPickError.value, 'error', 5600)
+  } finally {
+    answerPickBusy.value = false
+    answerPickStep.value = ''
+  }
 }
 
 async function runAnswerFill(target: Question, pending: PendingAnswer) {
@@ -457,7 +843,7 @@ async function runAnswerFill(target: Question, pending: PendingAnswer) {
   answerPickStep.value = '正在读取答案区域原图…'
   let step = '答案图读取'
   try {
-    const rawImage = await buildRegionsImage(pending.paperId, [pending.region])
+    const rawImage = await resolvePendingAnswerImage(pending)
     if (!rawImage) throw new Error('无法读取答案区域原图，原试卷可能已被删除，请回到「题目切割」重新框选')
     const answerImage = await compressImage(rawImage).catch(() => rawImage)
     let question = state.questions.find((q) => q.id === target.id) ?? target
@@ -476,22 +862,9 @@ async function runAnswerFill(target: Question, pending: PendingAnswer) {
     step = '答案写入'
     answerPickStep.value = '正在写入参考答案…'
     await updateQuestion(question.id, { answer: recognized.text, answerBlocks: recognized.blocks, answerImage })
-    const targetLabel = questionLabelOf(question)
-    const pendingSubject = state.papers.find((p) => p.id === pending.paperId)?.subject
-    const pendingNo =
-      ui.pendingAnswers.filter((item) => item.paperId === pending.paperId).findIndex((item) => item.id === pending.id) + 1
-    const pendingLabel = answerTag(pendingSubject, pendingNo)
-    removePendingAnswer(pending.id)
-    exitAnswerPick()
-    const remains = ui.pendingAnswers.length
+    syncDraftAnswer(question.id)
     const figures = recognized.figureCount ? `（含 ${recognized.figureCount} 张插图）` : ''
-    toast(
-      remains
-        ? `已写入「${targetLabel}」的参考答案${figures}并移除「${pendingLabel}」，还有 ${remains} 个答案框待处理`
-        : `已写入「${targetLabel}」的参考答案${figures}，请核对`,
-      'success',
-      4200
-    )
+    closePendingAnswer(pending, `已写入「${questionLabelOf(question)}」的参考答案${figures}，请核对`)
   } catch (error) {
     answerPickError.value = `${step}失败：${(error as Error).message || '未知错误'}`
     toast(answerPickError.value, 'error', 5600)
@@ -597,6 +970,11 @@ function relayoutFromPaper() {
 
 function openPaper() {
   if (!draft.value) return
+  // 选择答案目标时，题目文档会挡住底部「仅存答案图 / 识别并填入」，先不让它打开
+  if (activePending.value) {
+    toast('正在选择答案目标，先完成或取消这次添加，再打开题目文档', 'warning', 3600)
+    return
+  }
   if (hasDraftContent.value) {
     const merged = mergeContinuationLines(draft.value.content!)
     if (merged.changed) {
@@ -722,6 +1100,10 @@ onBeforeUnmount(() => {
             <button v-if="keyword" class="clear-btn" @click="keyword = ''"><X :size="13" /></button>
           </div>
 
+          <select v-model="filterStudent" class="select filter-select" style="width: 124px">
+            <option value="">全部学员</option>
+            <option v-for="s in studentOptions" :key="s.id" :value="String(s.id)">{{ s.name }}</option>
+          </select>
           <select v-model="filterSubject" class="select filter-select">
             <option value="">全部学科</option>
             <option v-for="s in subjectOptions" :key="s">{{ s }}</option>
@@ -741,7 +1123,9 @@ onBeforeUnmount(() => {
 
           <div class="toolbar-spacer" />
 
-          <button class="btn btn-sm" @click="selectAllVisible"><Check :size="13" /> 全选结果</button>
+          <button class="btn btn-sm" :disabled="!filtered.length" @click="selectAllVisible"><Check :size="13" /> 全选结果</button>
+          <button class="btn btn-sm" :disabled="!filtered.length" title="反选全部筛选结果，不只当前页" @click="invertVisibleSelection">反选结果</button>
+          <button v-if="ui.exportIds.length" class="btn btn-ghost btn-sm" @click="clearSelection">取消全选</button>
           <button class="btn btn-primary btn-sm" :disabled="!ui.exportIds.length" @click="goExport">
             导出所选 {{ ui.exportIds.length ? `(${ui.exportIds.length})` : '' }}
             <ArrowRight :size="13" />
@@ -753,12 +1137,23 @@ onBeforeUnmount(() => {
             <option value="">全部知识点</option>
             <option v-for="k in knowledgeOptions" :key="k">{{ k }}</option>
           </select>
-          <select v-model="filterDifficulty" class="select filter-select" style="width: 108px">
+          <select v-model="filterErrorTag" class="select filter-select" style="width: 118px">
+            <option value="">全部错因</option>
+            <option v-for="t in errorTagOptions" :key="t">{{ t }}</option>
+          </select>
+          <select v-model="filterMastery" class="select filter-select" style="width: 108px">
+            <option value="">全部掌握度</option>
+            <option value="0">未掌握</option>
+            <option value="1">半懂</option>
+            <option value="2">已掌握</option>
+          </select>
+          <select v-model="filterDifficulty" class="select filter-select" style="width: 104px">
             <option value="">全部难度</option>
             <option v-for="(label, level) in DIFFICULTY_LABELS" :key="level" :value="String(level)">{{ level }} · {{ label }}</option>
           </select>
-          <select v-model="filterPaper" class="select filter-select" style="width: 152px">
+          <select v-model="filterPaper" class="select filter-select" style="width: 148px">
             <option value="">全部出处</option>
+            <option value="detached">独立错题（已脱离试卷）</option>
             <option v-for="p in state.papers" :key="p.id" :value="String(p.id)">{{ p.title }}</option>
           </select>
           <select v-model="sortBy" class="select filter-select" style="width: 116px">
@@ -767,6 +1162,9 @@ onBeforeUnmount(() => {
             <option value="difficulty">难度从高到低</option>
           </select>
           <button v-if="hasFilters" class="btn btn-ghost btn-sm" @click="resetFilters"><RotateCcw :size="12" /> 重置筛选</button>
+          <button class="btn btn-sm" :disabled="batchLayout.running" @click="quickOpen = true">
+            <ClipboardPaste :size="12" /> 截图入库
+          </button>
           <button class="btn btn-sm btn-ai" :disabled="batchLayout.running || !unrecognizedQuestions.length" @click="startBatchLayout">
             <Loader2 v-if="batchLayout.running" :size="12" class="spin" />
             <Sparkles v-else :size="12" />
@@ -777,6 +1175,23 @@ onBeforeUnmount(() => {
           </button>
 
           <div class="toolbar-spacer" />
+          <template v-if="ui.exportIds.length">
+            <button class="btn btn-sm" title="直接结案，不再安排复查" @click="markMastered">
+              <Check :size="12" /> 标记已掌握
+            </button>
+            <button class="btn btn-sm btn-ai" title="按「会了 / 半会 / 不会」批量判定，自动排下次复查" @click="lessonJudgeOpen = true">
+              <Sparkles :size="12" /> 本课判定
+            </button>
+            <button class="btn btn-sm" @click="openSubjectModal"><Tag :size="12" /> 设置科目</button>
+            <button class="btn btn-sm btn-ai" title="只复习勾选题目；未勾选题目不改变掌握度与排程" @click="goReviewSelected">
+              <Play :size="12" /> 复习所选
+            </button>
+            <button class="btn btn-sm btn-ai" @click="ui.view = 'practice'"><Sparkles :size="12" /> 练习所选</button>
+            <select class="select filter-select" style="width: 116px" value="" @change="onBulkTag">
+              <option value="">批量打错因…</option>
+              <option v-for="t in errorTagOptions" :key="t" :value="t">{{ t }}</option>
+            </select>
+          </template>
           <div v-if="ui.exportIds.length" class="selection-chip">
             已选 <strong>{{ ui.exportIds.length }}</strong> 道题
             <button class="chip-remove" @click="clearSelection"><X :size="11" /></button>
@@ -830,7 +1245,7 @@ onBeforeUnmount(() => {
               <div class="q-thumb-index">{{ questionLabelOf(question) }}</div>
             </div>
             <div class="q-body">
-              <div class="q-text" v-html="question.text ? highlight(snippet(question.text)) : '<span style=\'color:#a2a9b8\'>（暂无题干文字，可生成题目文档）</span>'"></div>
+              <div class="q-text" v-html="question.text ? highlight(snippet(question.text)) : '<span style=\'color:#a2a9b8\'>（图片题 · 导出按原图排版）</span>'"></div>
               <div class="q-meta">
                 <span class="badge" :class="TYPE_BADGE_CLASS[question.question_type] || 'badge-gray'">{{ question.question_type }}</span>
                 <span class="chip" style="height: 20px; font-size: 11px">
@@ -839,16 +1254,29 @@ onBeforeUnmount(() => {
                 <span v-if="question.knowledge.length" class="chip" style="height: 20px; font-size: 11px; max-width: 116px; overflow: hidden; text-overflow: ellipsis">
                   <Tag :size="10" /> {{ question.knowledge[0] }}{{ question.knowledge.length > 1 ? ` +${question.knowledge.length - 1}` : '' }}
                 </span>
-                <span v-if="question.answer.trim()" class="badge badge-amber">已有答案</span>
+                <span v-if="hasAnswerContent(question)" class="badge badge-amber" :title="answerSourceLabel(question)">
+                  {{ isImageOnlyAnswer(question) ? '图片答案' : '已有答案' }}
+                </span>
+                <span class="mastery-badge" :class="MASTERY_META[question.mastery]?.className">
+                  {{ MASTERY_META[question.mastery]?.label ?? '未掌握' }}
+                </span>
                 <span
-                  v-if="!(paperOf(question)?.subject ?? '').trim()"
+                  v-if="question.error_tags.length"
+                  class="chip err-chip"
+                  style="height: 20px; font-size: 11px; max-width: 110px; overflow: hidden; text-overflow: ellipsis"
+                  :title="question.error_tags.join('、')"
+                >
+                  {{ question.error_tags[0] }}{{ question.error_tags.length > 1 ? ` +${question.error_tags.length - 1}` : '' }}
+                </span>
+                <span
+                  v-if="!contextOfQuestion(question).subject.trim()"
                   class="badge badge-gray"
-                  title="该题所属试卷未填写学科，可到「试卷导入」编辑试卷补填"
+                  title="该题没有学科信息，可编辑题目来源补填"
                 >
                   未设学科
                 </span>
               </div>
-              <div class="q-source">{{ paperOf(question)?.title || '未关联试卷' }}</div>
+              <div class="q-source">{{ sourceLine(question) }}</div>
             </div>
           </div>
         </div>
@@ -875,7 +1303,7 @@ onBeforeUnmount(() => {
               {{ draft ? questionLabelOf(draft) : '' }}
               <span v-if="dirty" class="badge badge-amber">未保存</span>
             </div>
-            <div class="hint" style="margin-top: 3px">{{ activePaper?.title || '未关联试卷' }}</div>
+            <div class="hint" style="margin-top: 3px">{{ sourceLine(draft) }}</div>
           </div>
           <button class="btn btn-primary btn-sm" :disabled="saving || !dirty" @click="saveDraft()">
             <Loader2 v-if="saving" :size="12" class="spin" />
@@ -895,7 +1323,7 @@ onBeforeUnmount(() => {
                 {{ contentStats?.paragraphs }} 段 · {{ contentStats?.math }} 公式 · {{ contentStats?.figures }} 图形
                 <span v-if="contentStats?.unresolved"> · {{ contentStats?.unresolved }} 个待确认</span>
               </template>
-              <template v-else>尚未识别题目文档</template>
+              <template v-else>图片题 · 尚未识别文字</template>
             </div>
             <div class="content-toolbar-actions">
               <button class="btn btn-primary btn-sm" @click="openPaper">
@@ -917,6 +1345,16 @@ onBeforeUnmount(() => {
         <div class="inspector-attrs">
           <div class="inspector-attrs-title">题目属性</div>
           <label class="inspector-attr">
+            <span>科目</span>
+            <SubjectInput
+              v-model="subjectDraft"
+              compact
+              :options="subjectCandidates"
+              placeholder="例如：物理，留空为未设学科"
+              @commit="onSubjectCommit"
+            />
+          </label>
+          <label class="inspector-attr">
             <span>题型</span>
             <select class="select" :value="draft.question_type" @change="onQuestionTypeChange">
               <option v-for="type in QUESTION_TYPES" :key="type" :value="type">{{ type }}</option>
@@ -928,6 +1366,56 @@ onBeforeUnmount(() => {
               <option v-for="level in 5" :key="level" :value="level">{{ level }} · {{ DIFFICULTY_LABELS[level] }}</option>
             </select>
           </label>
+
+          <div class="inspector-attr-block">
+            <span class="inspector-attr-label">掌握度</span>
+            <div class="mastery-toggle">
+              <button
+                class="mastery-btn"
+                :class="{ active: draft.mastery === 0 }"
+                @click="setMastery(0)"
+              >未掌握</button>
+              <button
+                class="mastery-btn"
+                :class="{ active: draft.mastery === 1 }"
+                @click="setMastery(1)"
+              >半懂</button>
+              <button
+                class="mastery-btn"
+                :class="{ active: draft.mastery === 2 }"
+                @click="setMastery(2)"
+              >已掌握</button>
+            </div>
+          </div>
+
+          <div class="inspector-attr-block">
+            <span class="inspector-attr-label">错因</span>
+            <div class="tag-picker">
+              <button
+                v-for="tag in errorTagOptions"
+                :key="tag"
+                type="button"
+                class="tag-btn"
+                :class="{ active: draft.error_tags.includes(tag) }"
+                @click="toggleErrorTag(tag)"
+              >
+                {{ tag }}
+              </button>
+            </div>
+          </div>
+
+          <div class="inspector-attr-block">
+            <span class="inspector-attr-label">来源与复习</span>
+            <div class="hint" style="line-height: 1.8">
+              {{ sourceLine(draft) }}<br />
+              {{ contextOfQuestion(draft).subject || '未设学科' }} · {{ contextOfQuestion(draft).exam_date || '无日期' }} ·
+              累计做错 {{ draft.wrong_count }} 次<br />
+              <template v-if="draft.review">
+                下次复查 {{ draft.review.next_at }}（第 {{ draft.review.stage }} 次复查 · 约 {{ draft.review.interval_days }} 天后）
+              </template>
+              <template v-else>已掌握，暂无复习计划</template>
+            </div>
+          </div>
         </div>
 
         <div class="editor-actions">
@@ -936,6 +1424,57 @@ onBeforeUnmount(() => {
         </div>
       </template>
     </aside>
+
+    <AppModal v-if="lessonJudgeOpen" title="本课判定" :z-index="95" @close="lessonJudgeOpen = false">
+      <template #description>
+        对已选 {{ ui.exportIds.length }} 道题统一判定。只更新掌握度与下次复查时间，不写入作答记录（不影响练习正确率）。
+      </template>
+      <div class="judge-grid">
+        <button class="judge-btn ok" :disabled="judging" @click="judgeSelected('right')">
+          <strong>都会了</strong>
+          <span>按阶梯推到第 1 / 2 / 4 / 8 次课后复查</span>
+        </button>
+        <button class="judge-btn half" :disabled="judging" @click="judgeSelected('partial')">
+          <strong>半会</strong>
+          <span>排到下次课再练一遍</span>
+        </button>
+        <button class="judge-btn bad" :disabled="judging" @click="judgeSelected('wrong')">
+          <strong>还不会</strong>
+          <span>排到下次课重讲，错次 +1</span>
+        </button>
+      </div>
+      <div class="hint" style="margin-top: 12px; line-height: 1.7">
+        想逐题记录用时与正确率，用「练习所选」走完整练习；这里只是课末快速收尾。
+      </div>
+      <template #actions>
+        <button class="btn" @click="lessonJudgeOpen = false">取消</button>
+      </template>
+    </AppModal>
+
+    <AppModal v-if="subjectModal" title="设置所选题目的科目" :z-index="95" @close="subjectModal = false">
+      <template #description>
+        将作用于已选的 {{ ui.exportIds.length }} 道题。只改这些题目自身的科目快照，不影响所属试卷与其他同卷题目。
+      </template>
+      <div class="field">
+        <label class="label">科目</label>
+        <SubjectInput
+          v-model="bulkSubject"
+          :options="subjectCandidates"
+          chips
+          placeholder="例如：物理；留空表示清除科目"
+        />
+      </div>
+      <div class="hint" style="margin-top: 10px; line-height: 1.7">
+        留空后点「应用」等同于清除科目，题目会显示为「未设学科」。整份试卷的学科若有误，请到「录入」页编辑试卷，以免同卷题目被逐个改乱。
+      </div>
+      <template #actions>
+        <button class="btn" @click="subjectModal = false">取消</button>
+        <button class="btn" :disabled="!bulkSubject.trim()" @click="applySubjectToSelected('')">清除科目</button>
+        <button class="btn btn-primary" @click="applySubjectToSelected(bulkSubject)">
+          <Tag :size="14" /> 应用到所选 ({{ ui.exportIds.length }})
+        </button>
+      </template>
+    </AppModal>
 
     <AppModal v-if="pendingDelete" title="删除这道题目？" @close="pendingDelete = null">
       <template #description>题目图片与文字记录将被移除，无法恢复。</template>
@@ -980,6 +1519,8 @@ onBeforeUnmount(() => {
       </template>
     </AppModal>
 
+    <QuickShotDialog v-if="quickOpen" @close="quickOpen = false" />
+
     <div v-if="activePending" class="answer-pick-bar">
       <div class="answer-pick-main">
         <div class="answer-pick-mode">
@@ -998,9 +1539,21 @@ onBeforeUnmount(() => {
         <div v-else class="answer-pick-target">
           {{ answerPickSummary || '点击下方任意题目卡片，选中要填入答案的题目' }}
         </div>
+        <div v-if="!answerPickBusy" class="answer-pick-tip">
+          存图不调用 AI，答案按原图保存；识别可稍后在题目文档中再做。
+        </div>
       </div>
       <div class="answer-pick-actions">
         <button class="btn btn-ghost btn-sm" :disabled="answerPickBusy" @click="cancelAnswerPick">取消</button>
+        <button
+          class="btn btn-sm"
+          :disabled="!answerPickTargetId || answerPickBusy"
+          title="跳过识别，直接把框选区域的原图存为答案（不消耗 AI）"
+          @click="startAnswerImageSave"
+        >
+          <Check v-if="!answerPickBusy" :size="13" />
+          仅存答案图
+        </button>
         <button class="btn btn-primary btn-sm" :disabled="!answerPickTargetId || answerPickBusy" @click="startAnswerFill">
           <Loader2 v-if="answerPickBusy" :size="13" class="spin" />
           <Sparkles v-else :size="13" />
@@ -1009,14 +1562,26 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <AppModal v-if="answerOverwriteTarget" title="覆盖已有答案？" @close="answerOverwriteTarget = null">
+    <AppModal v-if="answerOverwriteTarget" title="覆盖已有答案？" :z-index="95" @close="answerOverwriteTarget = null">
       <template #description>
-        「{{ answerOverwriteLabel }}」已有参考答案，识别结果将覆盖原答案。
+        <template v-if="answerOverwriteMode === 'image'">
+          「{{ answerOverwriteLabel }}」已有参考答案，保存的答案原图将替换原有文字/结构化答案（之后按图片展示）。
+        </template>
+        <template v-else>
+          「{{ answerOverwriteLabel }}」已有参考答案，识别结果将覆盖原答案。
+        </template>
       </template>
       <div class="hint">{{ snippet(answerOverwriteTarget.text || '（无题干文字）') }}</div>
       <template #actions>
         <button class="btn" @click="answerOverwriteTarget = null">取消</button>
-        <button class="btn btn-primary" @click="confirmAnswerOverwrite">
+        <button
+          v-if="answerOverwriteMode === 'image'"
+          class="btn btn-primary"
+          @click="confirmAnswerOverwrite"
+        >
+          <Check :size="14" /> 覆盖并保存图片
+        </button>
+        <button v-else class="btn btn-primary" @click="confirmAnswerOverwrite">
           <Sparkles :size="14" /> 覆盖并识别
         </button>
       </template>
@@ -1221,7 +1786,8 @@ onBeforeUnmount(() => {
   position: fixed;
   left: 50%;
   bottom: 18px;
-  z-index: 30;
+  /* 高于题目文档遮罩（80），低于提示弹窗（95）：选择目标过程中始终可点 */
+  z-index: 85;
   display: flex;
   align-items: center;
   gap: 16px;
@@ -1280,6 +1846,12 @@ onBeforeUnmount(() => {
   color: var(--text);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.answer-pick-tip {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--text-3);
+  line-height: 1.5;
 }
 .answer-pick-progress {
   display: flex;
@@ -1471,6 +2043,12 @@ onBeforeUnmount(() => {
   padding-bottom: 0;
   font-size: 12.5px;
 }
+.inspector-attr .input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  font-size: 12.5px;
+}
 .editor-actions {
   display: flex;
   align-items: center;
@@ -1481,5 +2059,149 @@ onBeforeUnmount(() => {
 }
 .spin {
   animation: spin 0.8s linear infinite;
+}
+/* 掌握度徽标：红 / 黄 / 绿，一眼扫出薄弱题 */
+.mastery-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border: 1px solid transparent;
+}
+.mastery-badge.mastery-0 {
+  background: #fdeced;
+  color: #c02b31;
+  border-color: #f7d3d5;
+}
+.mastery-badge.mastery-1 {
+  background: #fff6e6;
+  color: #a9660a;
+  border-color: #f8e3c2;
+}
+.mastery-badge.mastery-2 {
+  background: #e9f7f0;
+  color: #0f7d52;
+  border-color: #cfeddd;
+}
+.judge-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+.judge-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 14px 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #fff;
+  cursor: pointer;
+  text-align: center;
+  transition: all 0.14s;
+}
+.judge-btn strong {
+  font-size: 13px;
+}
+.judge-btn span {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-3);
+}
+.judge-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+.judge-btn.ok {
+  border-color: #bfe6d8;
+  background: #f2fbf7;
+}
+.judge-btn.ok strong {
+  color: #0f6e56;
+}
+.judge-btn.half {
+  border-color: #f0dcb4;
+  background: #fdf8ec;
+}
+.judge-btn.half strong {
+  color: #8a5b12;
+}
+.judge-btn.bad {
+  border-color: #f3c9c9;
+  background: #fdf3f3;
+}
+.judge-btn.bad strong {
+  color: #a12d2d;
+}
+.judge-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.err-chip {
+  background: #f4f1fd;
+  color: #6d4bb5;
+  border: 1px solid #e6ddf9;
+}
+.inspector-attr-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+}
+.inspector-attr-label {
+  font-size: 11.5px;
+  color: var(--text-3);
+  font-weight: 600;
+}
+.mastery-toggle {
+  display: flex;
+  gap: 4px;
+}
+.mastery-btn {
+  flex: 1;
+  border: 1px solid var(--border);
+  background: #fff;
+  color: var(--text-2);
+  font-size: 11.5px;
+  padding: 5px 0;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: all 0.14s;
+}
+.mastery-btn:hover {
+  border-color: #c7ceee;
+}
+.mastery-btn.active {
+  background: #eef0ff;
+  border-color: #b9bdf0;
+  color: #4f46e5;
+  font-weight: 600;
+}
+.tag-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.tag-btn {
+  border: 1px solid var(--border);
+  background: #fff;
+  color: var(--text-2);
+  font-size: 11.5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: all 0.14s;
+}
+.tag-btn:hover {
+  border-color: #c7ceee;
+}
+.tag-btn.active {
+  background: #f4f1fd;
+  border-color: #d7c9f5;
+  color: #6d4bb5;
+  font-weight: 600;
 }
 </style>

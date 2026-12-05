@@ -1,10 +1,22 @@
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { arrayBufferToBase64, base64ToArrayBuffer } from './utils/base64'
-import type { AppSettings, KnowledgePoint, Paper, Question, StoredFile } from './types'
+import type {
+  AppSettings,
+  Attempt,
+  KnowledgePoint,
+  Paper,
+  PracticeSession,
+  Question,
+  StoredFile,
+  Student
+} from './types'
 
-const DB_NAME = 'study-si'
-const DB_VERSION = 1
+const DB_NAME = 'cuoti'
+const DB_VERSION = 2
 const desktop = isTauri()
+
+/** 桌面版走 SQLite（Rust 侧 records 表），浏览器开发模式走 IndexedDB */
+const OBJECT_STORES = ['papers', 'questions', 'knowledge', 'students', 'sessions', 'attempts', 'files', 'settings']
 
 let dbPromise: Promise<IDBDatabase> | null = null
 
@@ -14,21 +26,19 @@ function open(): Promise<IDBDatabase> {
     const req = indexedDB.open(DB_NAME, DB_VERSION)
     req.onupgradeneeded = () => {
       const db = req.result
-      if (!db.objectStoreNames.contains('papers')) {
-        db.createObjectStore('papers', { keyPath: 'id', autoIncrement: true })
-      }
-      if (!db.objectStoreNames.contains('questions')) {
-        const s = db.createObjectStore('questions', { keyPath: 'id', autoIncrement: true })
-        s.createIndex('paper_id', 'paper_id', { unique: false })
-      }
-      if (!db.objectStoreNames.contains('knowledge')) {
-        db.createObjectStore('knowledge', { keyPath: 'id', autoIncrement: true })
-      }
-      if (!db.objectStoreNames.contains('files')) {
-        db.createObjectStore('files', { keyPath: 'paper_id' })
-      }
-      if (!db.objectStoreNames.contains('settings')) {
-        db.createObjectStore('settings', { keyPath: 'key' })
+      for (const name of OBJECT_STORES) {
+        if (db.objectStoreNames.contains(name)) continue
+        if (name === 'files') {
+          db.createObjectStore(name, { keyPath: 'paper_id' })
+          continue
+        }
+        if (name === 'settings') {
+          db.createObjectStore(name, { keyPath: 'key' })
+          continue
+        }
+        const store = db.createObjectStore(name, { keyPath: 'id', autoIncrement: true })
+        if (name === 'questions') store.createIndex('paper_id', 'paper_id', { unique: false })
+        if (name === 'questions') store.createIndex('student_id', 'student_id', { unique: false })
       }
     }
     req.onsuccess = () => resolve(req.result)
@@ -91,6 +101,9 @@ export const repositories = {
   papers: () => db.getAll<Paper>('papers'),
   questions: () => db.getAll<Question>('questions'),
   knowledge: () => db.getAll<KnowledgePoint>('knowledge'),
+  students: () => db.getAll<Student>('students'),
+  sessions: () => db.getAll<PracticeSession>('sessions'),
+  attempts: () => db.getAll<Attempt>('attempts'),
   savedFile: async (paperId: number): Promise<StoredFile | undefined> => {
     if (desktop) {
       const row = await invoke<FileRecord | null>('file_read', { paperId })

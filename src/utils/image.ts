@@ -1,3 +1,33 @@
+/** 图片题宽度比例范围：相对内容区宽度，下限防过小，上限即铺满 */
+export const IMAGE_SCALE_MIN = 0.3
+export const IMAGE_SCALE_MAX = 1
+export const IMAGE_SCALE_STEP = 0.01
+
+/** 把任意输入规整成合法比例；无值或非法值返回 null，表示「自动」 */
+export function normalizeImageScale(value: number | null | undefined): number | null {
+  const num = Number(value)
+  if (!Number.isFinite(num) || num <= 0) return null
+  return Math.min(IMAGE_SCALE_MAX, Math.max(IMAGE_SCALE_MIN, num))
+}
+
+/** 比例的可读文案：「自动」/「85%」 */
+export function imageScaleLabel(value: number | null | undefined): string {
+  const scale = normalizeImageScale(value)
+  return scale == null ? '自动' : `${Math.round(scale * 100)}%`
+}
+
+/**
+ * 计算图片题导出宽度。
+ * - 未设比例（自动）：按原图像素自适应，只缩不放 —— 与旧行为一致。
+ * - 设了比例：按内容区宽度 × 比例铺开，小图允许放大，使多道题尺寸统一。
+ */
+export function fitImageWidth(naturalWidth: number, targetWidth: number, scale?: number | null): number {
+  const ratio = normalizeImageScale(scale)
+  const natural = Math.max(1, Math.round(naturalWidth || targetWidth))
+  if (ratio == null) return Math.max(1, Math.round(Math.min(targetWidth, natural)))
+  return Math.max(1, Math.round(targetWidth * ratio))
+}
+
 export function dataUrlToBytes(dataUrl: string): Uint8Array {
   const base64 = dataUrl.split(',')[1] ?? ''
   const binary = atob(base64)

@@ -2,8 +2,9 @@ import { PDFDocument } from 'pdf-lib'
 import JSZip from 'jszip'
 import PptxGenJS from 'pptxgenjs'
 import type { ExportOptions, Question } from '../types'
-import { createTextCanvas, dataUrlToBytes, loadImage, mimeOf, sanitizeFileName } from './image'
-import { renderQuestionBlock } from './contentRender'
+import { createTextCanvas, dataUrlToBytes, fitImageWidth, loadImage, mimeOf, sanitizeFileName } from './image'
+import { renderAnswerBlock, renderQuestionBlock } from './contentRender'
+import { hasContentDoc } from './layout'
 import { exportDocx } from './docxExport'
 
 const DPI = 200
@@ -95,10 +96,10 @@ function drawPageHeader(page: PageState, pageW: number, margin: number, contentW
   }
 }
 
-/** 按目标宽度等比缩放原题图，作为渲染失败时的兜底 */
-function imageToCanvas(image: HTMLImageElement, targetWidth: number): HTMLCanvasElement {
-  const width = Math.max(1, Math.round(Math.min(targetWidth, image.naturalWidth)))
-  const height = Math.max(1, Math.round((image.naturalHeight * width) / image.naturalWidth))
+/** 按目标宽度等比缩放原题图；scale 为手动设定的宽度比例，缺省时按原图像素自适应 */
+function imageToCanvas(image: HTMLImageElement, targetWidth: number, scale?: number | null): HTMLCanvasElement {
+  const width = fitImageWidth(image.naturalWidth, targetWidth, scale)
+  const height = Math.max(1, Math.round((image.naturalHeight * width) / (image.naturalWidth || width)))
   const canvas = document.createElement('canvas')
   canvas.width = width
   canvas.height = height
@@ -120,19 +121,80 @@ function sliceCanvas(source: HTMLCanvasElement, offsetY: number, height: number)
   return canvas
 }
 
-/** 渲染一道题的排版块；失败时回退原图 */
+/**
+ * 排版模式：
+ * - render：有题目文档，正常重排版
+ * - image：图片题（未识别文字），按原图导出，属于预期行为，不告警
+ * - fallback：有题目文档但排版失败，回退原图，需要告警
+ */
+type BlockMode = 'render' | 'image' | 'fallback'
+
+/** 图片题没有重排版，答案需要单独渲染后拼在题目原图下方，否则导出件里看不到答案 */
+async function stackAnswerSection(
+  base: HTMLCanvasElement,
+  question: Question,
+  widthPx: number,
+  baseFontPx: number
+): Promise<HTMLCanvasElement> {
+  const answer = await renderAnswerBlock(question, widthPx, baseFontPx)
+  if (!answer) return base
+
+  const gap = Math.max(8, Math.round(baseFontPx * 0.8))
+  const out = document.createElement('canvas')
+  out.width = Math.max(base.width, answer.width)
+  out.height = base.height + gap + answer.height
+  const ctx = out.getContext('2d')!
+  ctx.fillStyle = '#ffffff'
+  ctx.fillRect(0, 0, out.width, out.height)
+  ctx.drawImage(base, Math.round((out.width - base.width) / 2), 0)
+  ctx.drawImage(answer, Math.round((out.width - answer.width) / 2), base.height + gap)
+
+  base.width = 0
+  base.height = 0
+  answer.width = 0
+  answer.height = 0
+  return out
+}
+
+/** 渲染一道题的排版块；无题目文档时按原图导出，排版失败时回退原图 */
 async function renderBlock(
   question: Question,
   options: ExportOptions,
   widthPx: number,
   baseFontPx: number
-): Promise<{ canvas: HTMLCanvasElement; fallback: boolean; reason: string } | null> {
-  const rendered = await renderQuestionBlock(question, options, widthPx, baseFontPx)
-  if (rendered.canvas) return { canvas: rendered.canvas, fallback: false, reason: '' }
+): Promise<{ canvas: HTMLCanvasElement; mode: BlockMode; reason: string } | null> {
+  // 用户在导出选项里显式选了「原图导出」：即使已识别过，也一律按原图
+  const forceImage = options.contentMode === 'image'
+  if (!forceImage && hasContentDoc(question.content)) {
+    const rendered = await renderQuestionBlock(question, options, widthPx, baseFontPx)
+    // 正常重排版时答案已经画在题目画布里，不再重复拼接
+    if (rendered.canvas) return { canvas: rendered.canvas, mode: 'render', reason: '' }
+
+    const image = await loadImage(question.image).catch(() => null)
+    if (!image) return null
+    const fallback = imageToCanvas(image, widthPx, question.image_scale)
+    return {
+      canvas: options.showAnswer ? await stackAnswerSection(fallback, question, widthPx, baseFontPx) : fallback,
+      mode: 'fallback',
+      reason: rendered.error || '排版失败'
+    }
+  }
 
   const image = await loadImage(question.image).catch(() => null)
-  if (!image) return null
-  return { canvas: imageToCanvas(image, widthPx), fallback: true, reason: rendered.error || '排版失败' }
+  if (!image) {
+    // 选了原图导出但该题没有原图（例如文字题）：回退到已识别的排版内容，避免整题丢失
+    if (hasContentDoc(question.content)) {
+      const rendered = await renderQuestionBlock(question, options, widthPx, baseFontPx)
+      if (rendered.canvas) return { canvas: rendered.canvas, mode: 'render', reason: '' }
+    }
+    return null
+  }
+  const canvas = imageToCanvas(image, widthPx, question.image_scale)
+  return {
+    canvas: options.showAnswer ? await stackAnswerSection(canvas, question, widthPx, baseFontPx) : canvas,
+    mode: 'image',
+    reason: ''
+  }
 }
 
 function baseName(options: ExportOptions): string {
@@ -179,7 +241,7 @@ export async function exportPdf(
       onProgress?.({ done: i + 1, total: questions.length })
       continue
     }
-    if (block.fallback) warnings.push(`第 ${i + 1} 题排版失败（${block.reason}），已回退原图`)
+    if (block.mode === 'fallback') warnings.push(`第 ${i + 1} 题排版失败（${block.reason}），已回退原图`)
 
     if (options.onePerPage && current.hasBlock) {
       await flushPage()
@@ -191,13 +253,14 @@ export async function exportPdf(
 
     let offset = 0
     let firstSlice = true
+    // 比内容区窄的块（图片题按手动比例缩小时）水平居中，避免左一堆右一堆看起来更乱
+    const blockX = margin + gutter + Math.max(0, Math.round((blockWidth - block.canvas.width) / 2))
     while (offset < block.canvas.height) {
       if (contentBottom - current.y < 20 && current.hasContent) {
         await flushPage()
         current = createPage(pageW, pageH, margin)
       }
       const sliceH = Math.min(block.canvas.height - offset, contentBottom - current.y)
-      const x = margin + gutter
       if (firstSlice && options.showNumber) {
         current.ctx.fillStyle = '#0f172a'
         current.ctx.font = `600 ${ptToPx(11)}px "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif`
@@ -205,7 +268,7 @@ export async function exportPdf(
         current.ctx.textAlign = 'left'
         current.ctx.fillText(`${i + 1}.`, margin, current.y + 2)
       }
-      current.ctx.drawImage(block.canvas, 0, offset, block.canvas.width, sliceH, x, current.y, block.canvas.width, sliceH)
+      current.ctx.drawImage(block.canvas, 0, offset, block.canvas.width, sliceH, blockX, current.y, block.canvas.width, sliceH)
       current.y += sliceH
       current.hasContent = true
       current.hasBlock = true
@@ -272,9 +335,13 @@ export async function exportPptx(
       onProgress?.({ done: i + 1, total: questions.length })
       continue
     }
-    if (block.fallback) warnings.push(`第 ${i + 1} 题排版失败（${block.reason}），已回退原图`)
+    if (block.mode === 'fallback') warnings.push(`第 ${i + 1} 题排版失败（${block.reason}），已回退原图`)
 
     const sliceCount = Math.max(1, Math.ceil(block.canvas.height / maxSlicePx))
+    // 图片题按原图/手动比例可能比内容区窄，幻灯片里等比缩放并居中，避免被强行拉满
+    const widthRatio = Math.min(1, block.canvas.width / PPT_WIDTH_PX)
+    const imageW = contentWidth * widthRatio
+    const imageX = contentLeft + (contentWidth - imageW) / 2
     for (let sliceIndex = 0; sliceIndex < sliceCount; sliceIndex++) {
       const offset = sliceIndex * maxSlicePx
       const sliceH = Math.min(maxSlicePx, block.canvas.height - offset)
@@ -294,10 +361,10 @@ export async function exportPptx(
       }
       slide.addImage({
         data: slice.toDataURL('image/jpeg', 0.92),
-        x: contentLeft,
+        x: imageX,
         y: areaTop,
-        w: contentWidth,
-        h: sliceH / pxPerInch
+        w: imageW,
+        h: (sliceH / pxPerInch) * widthRatio
       })
       slice.width = 0
       slice.height = 0
@@ -324,9 +391,19 @@ export async function exportZip(questions: Question[], options: ExportOptions): 
     const ext = mimeOf(question.image) === 'image/png' ? 'png' : 'jpg'
     const fileName = ext === 'png' ? name.replace('.jpg', '.png') : name
     zip.file(fileName, dataUrlToBytes(question.image))
+
+    // 图片题的答案同样作为独立文件导出，避免素材包里只剩一句「未填写」
+    let answerFile = ''
+    if (options.showAnswer && question.answerImage) {
+      const answerExt = mimeOf(question.answerImage) === 'image/png' ? 'png' : 'jpg'
+      answerFile = `答案${String(i + 1).padStart(2, '0')}.${answerExt}`
+      zip.file(answerFile, dataUrlToBytes(question.answerImage))
+    }
+
     manifest.push({
       index: i + 1,
       image: fileName,
+      ...(answerFile ? { answer_image: answerFile } : {}),
       question_type: question.question_type,
       difficulty: question.difficulty,
       knowledge: question.knowledge,
@@ -336,7 +413,11 @@ export async function exportZip(questions: Question[], options: ExportOptions): 
     })
     lines.push(`第 ${i + 1} 题【${question.question_type}｜难度 ${question.difficulty}】${question.knowledge.length ? '｜' + question.knowledge.join('、') : ''}`)
     lines.push(question.text || '（暂无题干文字）')
-    if (options.showAnswer) lines.push(`答案：${question.answer || '（未填写）'}`)
+    if (options.showAnswer) {
+      if (question.answer.trim()) lines.push(`答案：${question.answer}`)
+      if (answerFile) lines.push(`答案图片：${answerFile}`)
+      if (!question.answer.trim() && !answerFile) lines.push('答案：（未填写）')
+    }
     lines.push('')
   }
 

@@ -6,6 +6,8 @@
 
 # 构建输出
 /dist
+/_dist_stale_*
+/release
 /src-tauri/target
 /src-tauri/gen/schemas
 
@@ -23,7 +25,13 @@
 
 # 本地临时文件与运行时数据
 /StudySI数据/
+/CuoTiData/
+/.vite/
+/devcheck.json
 
 # 系统文件
 .DS_Store
 Thumbs.db
+
+# 同步验证临时产物
+/.tmp-check/

@@ -4,12 +4,13 @@ import {
   batchLayout,
   beginBatchLayout,
   paperOf,
+  quickIndexOf,
   resetBatchLayout,
   state,
   updateQuestion
 } from '../store'
 import { analyzeQuestion, recommendKnowledge } from './ai'
-import { questionTag } from './label'
+import { questionTag, quickTag } from './label'
 import { hasContentDoc, recognizeQuestionLayout } from './layout'
 import { buildLayoutImage } from './layoutImage'
 import { toast } from '../composables/toast'
@@ -24,8 +25,10 @@ function isActive(runId: number): boolean {
 }
 
 function labelOf(question: Question): string {
+  const paper = paperOf(question)
+  if (!paper) return quickTag(Math.max(1, quickIndexOf(question)))
   const index = state.questions.filter((q) => q.paper_id === question.paper_id).findIndex((q) => q.id === question.id) + 1
-  return questionTag(paperOf(question)?.subject, index)
+  return questionTag(paper.subject, index)
 }
 
 /** 启动批量识别；已有任务在跑时返回 false，避免重复启动 */

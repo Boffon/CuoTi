@@ -1,0 +1,9 @@
+# 统一行尾，避免 macOS 构建脚本 / Windows 批处理在跨平台拉取后失效
+* text=auto eol=lf
+
+# Windows 批处理必须 CRLF，否则 goto / 标签跳转会失效
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Shell 脚本必须 LF，否则 mac 上会报 bad interpreter
+*.sh text eol=lf

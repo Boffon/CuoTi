@@ -1,0 +1,167 @@
+name: 构建安装包
+
+# 没有 Mac 也能出 macOS 包：在 GitHub 的 macOS runner 上编译，产物以 Artifact 下载。
+# 用法：仓库 Actions 页面 → 本 workflow → Run workflow → 选平台 → 等 10 分钟左右。
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 要构建哪些平台
+        required: true
+        default: mac-arm64
+        type: choice
+        options:
+          - mac-arm64        # M 芯片（推荐，体积最小）
+          - mac-universal    # Intel + M 芯片通用包，编译更久
+          - windows          # Windows NSIS 安装包
+          - all              # 三个都构建
+
+permissions:
+  contents: read
+
+jobs:
+  mac-arm64:
+    name: macOS (Apple Silicon)
+    if: ${{ inputs.platform == 'all' || inputs.platform == 'mac-arm64' }}
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: 安装 Rust（aarch64）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: 缓存 Rust 依赖与产物
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: mac-arm64
+
+      - name: 安装前端依赖
+        run: npm ci
+
+      # 未配置签名证书时产出未签名包：首次打开需右键 →「打开」，或清除隔离属性
+      - name: 编译并打包
+        run: npx tauri build --target aarch64-apple-darwin --bundles app,dmg
+
+      - name: 打包 .app（zip 才能保住可执行权限）
+        run: |
+          set -euo pipefail
+          cd src-tauri/target/aarch64-apple-darwin/release/bundle/macos
+          for app in *.app; do
+            ditto -c -k --sequesterRsrc --keepParent "$app" "${app%.app}-arm64.app.zip"
+          done
+          ls -lh
+
+      - name: 列出产物
+        run: |
+          find src-tauri/target/aarch64-apple-darwin/release/bundle -type f -name '*.dmg' -o -name '*.zip' | xargs -r ls -lh
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuoti-mac-arm64
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+            src-tauri/target/aarch64-apple-darwin/release/bundle/macos/*.app.zip
+
+  mac-universal:
+    name: macOS (Universal)
+    if: ${{ inputs.platform == 'all' || inputs.platform == 'mac-universal' }}
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: 安装 Rust（arm64 + x64）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: 缓存 Rust 依赖与产物
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: mac-universal
+
+      - name: 安装前端依赖
+        run: npm ci
+
+      - name: 编译并打包
+        run: npx tauri build --target universal-apple-darwin --bundles app,dmg
+
+      - name: 打包 .app
+        run: |
+          set -euo pipefail
+          cd src-tauri/target/universal-apple-darwin/release/bundle/macos
+          for app in *.app; do
+            ditto -c -k --sequesterRsrc --keepParent "$app" "${app%.app}-universal.app.zip"
+          done
+          ls -lh
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuoti-mac-universal
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+            src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app.zip
+
+  windows:
+    name: Windows (x64)
+    if: ${{ inputs.platform == 'all' || inputs.platform == 'windows' }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 Rust 依赖与产物
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: windows
+
+      - name: 安装前端依赖
+        run: npm ci
+
+      - name: 编译并打包
+        run: npx tauri build --bundles nsis
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuoti-windows
+          if-no-files-found: error
+          retention-days: 30
+          path: src-tauri/target/release/bundle/nsis/*.exe

@@ -14,7 +14,16 @@ import {
 } from 'lucide-vue-next'
 import { canvasToDataUrl, composeDataUrls, cropCanvas } from '../utils/image'
 import { getPaperSource, type PaperSource } from '../utils/source'
-import { addPendingAnswer, createQuestion, deleteQuestion, removePendingAnswer, state, ui } from '../store'
+import {
+  addPendingAnswer,
+  createQuestion,
+  deleteQuestion,
+  removePendingAnswer,
+  setPendingAnswerImage,
+  state,
+  syncStudentOfPaper,
+  ui
+} from '../store'
 import { toast } from '../composables/toast'
 import { guessQuestionType } from '../utils/questionType'
 import { answerTag, questionTag, subjectName } from '../utils/label'
@@ -111,6 +120,8 @@ async function loadDocument() {
     return
   }
   const paperId = ui.activePaperId
+  // 打开哪份卷就站到哪个学员的视角：后续「添加答案」跳题库才不会落到别人的错题本
+  void syncStudentOfPaper(paperId)
   loading.value = true
   loadError.value = ''
   try {
@@ -245,22 +256,29 @@ function clearPending() {
   draftBox.value = null
 }
 
+/** 导出时内容区在 200DPI 下约 1370px 宽；按最窄框反推整页渲染宽度，保证小框裁出来也够清晰 */
+const CONTENT_TARGET_PX = 1370
+const PAGE_RENDER_MIN = 1600
+const PAGE_RENDER_MAX = 2800
+
 async function buildImage(regions: Region[]): Promise<string> {
   if (!doc.value) throw new Error('文档未就绪')
   const source = doc.value
   const ordered = [...regions].sort((a, b) => a.page - b.page || a.y - b.y)
   const pageCanvases = new Map<number, HTMLCanvasElement>()
   const parts: string[] = []
+  const narrowest = Math.max(0.15, Math.min(...ordered.map((region) => region.w)))
+  const renderWidth = Math.min(PAGE_RENDER_MAX, Math.max(PAGE_RENDER_MIN, Math.round(CONTENT_TARGET_PX / narrowest)))
   for (const region of ordered) {
     let canvas = pageCanvases.get(region.page)
     if (!canvas) {
-      canvas = await source.renderPage(region.page, 1600)
+      canvas = await source.renderPage(region.page, renderWidth)
       pageCanvases.set(region.page, canvas)
     }
     parts.push(canvasToDataUrl(cropCanvas(canvas, region)))
   }
   if (parts.length === 1) return parts[0]
-  return await composeDataUrls(parts, 14)
+  return await composeDataUrls(parts, 14, Math.min(2200, renderWidth))
 }
 
 async function saveRegions(regions: Region[]): Promise<Question | null> {
@@ -273,7 +291,8 @@ async function saveRegions(regions: Region[]): Promise<Question | null> {
     regions,
     text,
     question_type: guessQuestionType(text),
-    difficulty: 3
+    difficulty: 3,
+    channel: 'cut'
   })
 }
 
@@ -326,7 +345,17 @@ function dropPendingAnswer(id: number) {
   toast(`已移除「${answerTag(subject, index)}」`, 'info', 2200)
 }
 
-function pickAnswerTarget() {
+/** 跳题库前把当前学员对齐到这份试卷，避免切到别人的错题本里找不到目标题 */
+async function alignStudentToPaper(paperId: number) {
+  const before = ui.activeStudentId
+  await syncStudentOfPaper(paperId)
+  if (ui.activeStudentId !== before) {
+    const name = state.students.find((s) => s.id === ui.activeStudentId)?.name
+    if (name) toast(`当前学员已切到「${name}」，错题本同步切换`, 'info', 3000)
+  }
+}
+
+async function pickAnswerTarget() {
   if (!ui.activePaperId) {
     toast('请先选择一份试卷', 'warning')
     return
@@ -339,15 +368,34 @@ function pickAnswerTarget() {
   if (pendingBoxes.value.length === 1) {
     const region = pendingBoxes.value[0]
     const existing = ui.pendingAnswers.find((item) => item.paperId === paperId && sameRegion(item.region, region))
-    if (!existing) addPendingAnswer(paperId, region)
-    else ui.activePendingAnswerId = existing.id
+    // 顺手把原图裁出来存进答案框：之后「仅存答案图」不必再依赖原始试卷文件，
+    // 即使文件被移动、或渲染环境变化，答案图也已经落到本地数据里了。
+    let image = ''
+    generating.value = true
+    try {
+      image = await buildImage([region])
+    } catch {
+      image = ''
+    } finally {
+      generating.value = false
+    }
+    if (existing) {
+      if (image) setPendingAnswerImage(existing.id, image)
+      ui.activePendingAnswerId = existing.id
+    } else {
+      addPendingAnswer(paperId, region, image || undefined)
+    }
     pendingBoxes.value = []
     draftBox.value = null
+    await alignStudentToPaper(paperId)
     ui.view = 'bank'
+    const tail = image ? '（已裁好原图）' : '（原图将在题库中再裁一次）'
     toast(
-      existing ? '该区域已是待处理答案，已设为当前答案框' : '已暂存答案区域，请在题库中选择目标题目',
+      existing
+        ? '该区域已是待处理答案，已设为当前答案框'
+        : `已暂存答案区域${tail}，请在题库中选择目标题目：可直接「仅存答案图」，也可「识别并填入」`,
       'info',
-      3600
+      4200
     )
     return
   }
@@ -360,6 +408,7 @@ function pickAnswerTarget() {
     return
   }
   ui.activePendingAnswerId = target.id
+  await alignStudentToPaper(paperId)
   ui.view = 'bank'
   toast('请选择要填入答案的题目', 'info', 2600)
 }
@@ -556,7 +605,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="cut-statusbar">
-        按住拖动画框可连续圈选多个区域（可跨页），选好后点「创建题目」合成一题；框选单个答案区域后可点「添加答案」到题库中选择目标题目。已暂存的答案框会保留在画布上（虚线 · 学科+序号，如「物理1答案」），完成写入或手动取消才移除。放大后按住空格 + 左键拖动可平移画布。
+        按住拖动画框可连续圈选多个区域（可跨页），选好后点「创建题目」合成一题；框选单个答案区域后可点「添加答案」到题库中选择目标题目，此时可「仅存答案图」（跳过识别、直接存原图，不消耗 AI）或「识别并填入」。答案框在框选当下就会裁好原图一并暂存，之后即使原始试卷被移动也不影响存图。已暂存的答案框会保留在画布上（虚线 · 学科+序号，如「物理1答案」），完成写入或手动取消才移除。放大后按住空格 + 左键拖动可平移画布。
       </div>
     </div>
 
@@ -564,7 +613,7 @@ onBeforeUnmount(() => {
       <div class="inspector-head">
         <div>
           <div style="font-size: 13px; font-weight: 650">切割面板</div>
-          <div class="hint">{{ paper ? `${subjectName(paper.subject)} · ${paper.grade} · ${paper.year} 年` : '未选择试卷' }}</div>
+          <div class="hint">{{ paper ? `${paper.student_name || '未指定学员'} · ${subjectName(paper.subject)} · ${paper.grade} · ${paper.exam_date}` : '未选择试卷' }}</div>
         </div>
         <span class="badge badge-indigo">{{ paperQuestions.length }} 题</span>
       </div>
@@ -598,7 +647,7 @@ onBeforeUnmount(() => {
             「添加答案」仅支持一框一题，请只保留 1 个区域；多区域请用「创建题目」。
           </template>
           <template v-else-if="pendingBoxes.length === 1">
-            「添加答案」会暂存该区域并跳转题库，在题库中点击目标题目即可识别写入答案。
+            「添加答案」会暂存该区域并跳转题库；在题库中点击目标题目后，可选「仅存答案图」跳过识别直接存原图，或「识别并填入」转成文字。
           </template>
           <template v-else-if="paperPendingAnswers.length">
             「清空」只清当前框选；已暂存的答案框会保留在画布上，点「添加答案」可带当前答案框回题库更换目标题目。
@@ -624,20 +673,21 @@ onBeforeUnmount(() => {
           >
             <span class="answer-index">{{ answerTag(paper?.subject, entry.index + 1) }}</span>
             <span class="answer-meta">第 {{ entry.item.region.page }} 页 · 宽 {{ Math.round(entry.item.region.w * 100) }}%</span>
+            <span class="answer-ready" :class="{ ok: entry.item.image }">{{ entry.item.image ? '原图已就绪' : '待裁图' }}</span>
             <button class="btn btn-ghost btn-icon" title="移除该答案框" @click.stop="dropPendingAnswer(entry.item.id)">
               <Trash2 :size="13" />
             </button>
           </div>
         </div>
         <div class="hint" style="margin-top: 6px">
-          答案框在题库完成识别写入或点「取消」后才会移除；移除/完成后其余编号自动重排。
+          答案框在框选当下就裁好原图一并暂存；写入完成或点「取消」后才会移除，移除/完成后其余编号自动重排。
         </div>
       </div>
 
       <div class="panel-section" style="flex: 1">
         <div class="panel-section-title">
           <span>已切割题目</span>
-          <span class="hint">点击定位到该题区域</span>
+          <span class="hint">点击定位 · 图片大小可在导出页逐题调</span>
         </div>
 
         <div v-if="!paperQuestions.length" class="hint" style="padding: 18px 0; text-align: center">
@@ -681,7 +731,7 @@ onBeforeUnmount(() => {
         <div class="hint">
           1. 框选可连续多次，跨页时翻页继续框选；<br />
           2. 选好后点「创建题目」，所有区域按页码顺序纵向拼接成一题；<br />
-          3. 只框选答案区域时，点「添加答案」会暂存该区域并跳转题库，在题库中点选目标题目即可识别写入答案；答案框以虚线「物理1答案」的形式保留在画布上，写入完成或取消后才移除。
+          3. 只框选答案区域时，点「添加答案」会暂存该区域（连同裁好的原图）并跳转题库；在题库中点选目标题目后，可「仅存答案图」直接存原图（不识别、不调用 AI），也可「识别并填入」转成文字。答案框以虚线「物理1答案」的形式保留在画布上，写入完成或取消后才移除。
         </div>
       </div>
     </aside>
@@ -1045,5 +1095,17 @@ onBeforeUnmount(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text-3);
+}
+.answer-ready {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  color: #b45309;
+  background: #fdf1dc;
+  border-radius: 5px;
+  padding: 1px 5px;
+}
+.answer-ready.ok {
+  color: #15803d;
+  background: #e8f7ee;
 }
 </style>

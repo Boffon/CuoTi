@@ -2,7 +2,7 @@ import katex from 'katex'
 import 'katex/contrib/mhchem'
 import { getFontEmbedCSS, toSvg } from 'html-to-image'
 import type { AnswerBlock, ContentNode, ExportOptions, Question } from '../types'
-import { dataUrlToBytes, loadImage, mimeOf, sanitizeFileName } from './image'
+import { dataUrlToBytes, loadImage, mimeOf, normalizeImageScale, sanitizeFileName } from './image'
 
 export interface DocxExportProgress {
   done: number
@@ -140,13 +140,16 @@ function trimCanvas(source: HTMLCanvasElement): HTMLCanvasElement {
 async function imageRunFromDataUrl(
   src: string,
   targetWidth: number,
-  maxWidth: number
+  maxWidth: number,
+  allowUpscale = false
 ): Promise<{ data: Uint8Array; type: 'png' | 'jpg'; width: number; height: number } | null> {
   if (!src) return null
   try {
     const image = await loadImage(src)
-    const width = Math.max(10, Math.min(maxWidth, targetWidth, image.naturalWidth || maxWidth))
-    const height = Math.max(10, ((image.naturalHeight || 1) * width) / (image.naturalWidth || 1))
+    // allowUpscale：手动指定了图片宽度比例时，允许把小图放大到目标宽度（统一尺寸）
+    const natural = image.naturalWidth || maxWidth
+    const width = Math.max(10, Math.min(maxWidth, allowUpscale ? targetWidth : Math.min(targetWidth, natural)))
+    const height = Math.max(10, ((image.naturalHeight || 1) * width) / natural)
     return {
       data: dataUrlToBytes(src),
       type: mimeOf(src) === 'image/png' ? 'png' : 'jpg',
@@ -339,7 +342,9 @@ export async function exportDocx(
             .filter((line) => line.trim())
             .map((line) => ({ type: 'text', text: line }) as AnswerBlock)
         : []
-    if (!blocks.length) return []
+    // 图片题：既没有结构化块也没有文字，直接把答案原图整张插入，不依赖识别结果
+    const imageOnly = !blocks.length && !!question.answerImage
+    if (!blocks.length && !imageOnly) return []
 
     const paragraphs: any[] = [
       new Paragraph({
@@ -350,6 +355,12 @@ export async function exportDocx(
         children: [new TextRun({ text: '参考答案', bold: true, color: '334155', font: FONT, size: Math.round(baseSize * 0.9) })]
       })
     ]
+
+    if (imageOnly) {
+      const paragraph = await imageParagraph(question.answerImage as string, { width: 1 }, 'left', 0)
+      if (paragraph) paragraphs.push(paragraph)
+      return paragraphs
+    }
 
     for (const block of blocks) {
       if (block.type === 'image') {
@@ -422,7 +433,9 @@ export async function exportDocx(
       children.push(new Paragraph({ children: [new PageBreak()] }))
     }
 
-    const nodes = question.content?.content ?? []
+    // 「原图导出」模式：已识别的题也强制走原图，只有该题没有原图时才退回排版内容
+    const forceImage = options.contentMode === 'image' && !!question.image
+    const nodes = forceImage ? [] : question.content?.content ?? []
     let numbered = false
     for (const node of nodes) {
       let prefix = ''
@@ -439,7 +452,13 @@ export async function exportDocx(
       children.push(...(await contentParagraph(node, prefix)))
     }
     if (!nodes.length) {
-      const fallback = await imageRunFromDataUrl(question.image, contentWidthPx, contentWidthPx)
+      const imageScale = normalizeImageScale(question.image_scale)
+      const fallback = await imageRunFromDataUrl(
+        question.image,
+        contentWidthPx * (imageScale ?? 1),
+        contentWidthPx,
+        imageScale != null
+      )
       if (fallback) {
         children.push(
           new Paragraph({

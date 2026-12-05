@@ -19,14 +19,28 @@ export interface ChatOptions {
 
 export const PROVIDER_PRESETS: Record<
   Exclude<AiSettings['provider'], 'custom'>,
-  { label: string; baseUrl: string; model: string; visionModel: string }
+  { label: string; baseUrl: string; model: string; visionModel: string; hint: string }
 > = {
-  deepseek: { label: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat', visionModel: '' },
+  deepseek: {
+    label: 'DeepSeek',
+    baseUrl: 'https://api.deepseek.com/v1',
+    model: 'deepseek-chat',
+    visionModel: '',
+    hint: 'DeepSeek 官方接口，长文本与公式解析稳定，但不支持识图。'
+  },
   qwen: {
     label: '通义千问',
     baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
     model: 'qwen-plus',
-    visionModel: 'qwen-vl-max'
+    visionModel: 'qwen-vl-max',
+    hint: '阿里云百炼，文本与识图模型分开填写。'
+  },
+  siliconflow: {
+    label: '硅基流动',
+    baseUrl: 'https://api.siliconflow.cn/v1',
+    model: '',
+    visionModel: '',
+    hint: '模型名需填完整 ID（如 deepseek-ai/DeepSeek-V3）；识图请选带 VL 的模型。可点「拉取模型列表」直接选。'
   }
 }
 
@@ -34,7 +48,8 @@ export const PROVIDER_PRESETS: Record<
 export async function chat(config: AiSettings, messages: ChatMessage[], options: ChatOptions = {}): Promise<string> {
   if (!config.apiKey) throw new Error('尚未配置 API 密钥，请先在「设置」中填写 AI 接口信息')
   const baseUrl = config.baseUrl.replace(/\/+$/, '')
-  const timeoutMs = options.timeoutMs ?? 45000
+  const timeoutMs = options.timeoutMs ?? config.timeoutMs ?? 45000
+  const maxTokens = options.maxTokens ?? config.maxTokens ?? 1024
   const usesVision = messages.some(
     (message) => Array.isArray(message.content) && message.content.some((part) => part.type === 'image_url')
   )
@@ -45,13 +60,14 @@ export async function chat(config: AiSettings, messages: ChatMessage[], options:
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${config.apiKey}`
+        Authorization: `Bearer ${config.apiKey}`,
+        ...(config.extraHeaders ?? {})
       },
       body: JSON.stringify({
-        model: options.model || config.model,
+        model: options.model || (usesVision && config.visionModel ? config.visionModel : config.model),
         messages,
         temperature: options.temperature ?? config.temperature,
-        max_tokens: options.maxTokens ?? 1024,
+        max_tokens: maxTokens,
         stream: false
       }),
       signal: controller.signal
@@ -177,4 +193,42 @@ export async function analyzeQuestion(config: AiSettings, question: { text: stri
 /** 测试 AI 接口连通性 */
 export async function testConnection(config: AiSettings): Promise<string> {
   return await chat(config, [{ role: 'user', content: '请回复“连接成功”四个字。' }], { maxTokens: 64 })
+}
+
+/**
+ * 拉取服务商的模型列表（OpenAI 兼容的 GET /models）。
+ * 硅基流动有上百个模型 ID，手填容易出错，这里直接读回来给下拉框。
+ */
+export async function listModels(
+  config: AiSettings
+): Promise<{ id: string; label: string; vision: boolean }[]> {
+  if (!config.apiKey) throw new Error('请先填写 API 密钥')
+  const baseUrl = config.baseUrl.replace(/\/+$/, '')
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 20000)
+  try {
+    const response = await fetch(`${baseUrl}/models`, {
+      headers: { Authorization: `Bearer ${config.apiKey}`, ...(config.extraHeaders ?? {}) },
+      signal: controller.signal
+    })
+    if (!response.ok) {
+      if (response.status === 401) throw new Error('API 密钥无效（401）')
+      throw new Error(`拉取模型列表失败：${response.status}`)
+    }
+    const data = await response.json()
+    const rows: any[] = Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : []
+    return rows
+      .map((row) => {
+        const id = String(row?.id ?? '').trim()
+        return { id, label: id, vision: /vl|vision|omni|gpt-4o|multimodal/i.test(id) }
+      })
+      .filter((row) => row.id)
+      .sort((a, b) => a.id.localeCompare(b.id))
+  } catch (error) {
+    if ((error as Error).name === 'AbortError') throw new Error('拉取模型列表超时')
+    if ((error as Error).message.includes('Failed to fetch')) throw new Error('无法连接接口，请检查 Base URL 与网络')
+    throw error
+  } finally {
+    clearTimeout(timer)
+  }
 }

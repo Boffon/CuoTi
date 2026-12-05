@@ -11,6 +11,14 @@ export function questionTag(subject: string | null | undefined, indexInPaper: nu
   return `${subjectName(subject)}${indexInPaper}`
 }
 
+/** 截图速存题的编号前缀：这类题目没有关联试卷，也就没有学科与卷内序号 */
+export const QUICK_SUBJECT = '速存'
+
+/** 速存题编号：速存 + 全局序号，如「速存7」 */
+export function quickTag(index: number): string {
+  return `${QUICK_SUBJECT}${index}`
+}
+
 /** 答案框编号：题目编号规则 + 「答案」，如「物理3答案」 */
 export function answerTag(subject: string | null | undefined, indexInPaper: number): string {
   return `${questionTag(subject, indexInPaper)}答案`

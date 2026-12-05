@@ -1,0 +1,193 @@
+import type { SyncLocalData, SyncRow, SyncSnapshot, SyncStore, SyncSettingsBlob } from './types'
+import { SYNC_STORES } from './types'
+import { hashValue, stableStringify } from './stable'
+
+/** 生成跨设备稳定标识；优先用 crypto.randomUUID，老 WebView 退化为时间 + 随机 */
+export function newUid(): string {
+  const cryptoRef = (globalThis as { crypto?: Crypto }).crypto
+  if (cryptoRef?.randomUUID) return cryptoRef.randomUUID()
+  const random = Math.random().toString(16).slice(2, 10)
+  return `${Date.now().toString(16)}-${random}`
+}
+
+export function emptySnapshot(deviceId: string): SyncSnapshot {
+  return {
+    format: 'cuoti-sync',
+    version: 1,
+    deviceId,
+    createdAt: new Date().toISOString(),
+    counts: {},
+    students: [],
+    knowledge: [],
+    papers: [],
+    questions: [],
+    sessions: [],
+    attempts: [],
+    settings: null
+  }
+}
+
+/** 本地数据 → 规范快照：去自增 id、补 uid、外键换成 uid */
+export function toCanonical(data: SyncLocalData, deviceId: string): SyncSnapshot {
+  const studentUid = new Map<number, string>()
+  const paperUid = new Map<number, string>()
+  const knowledgeUid = new Map<number, string>()
+  const questionUid = new Map<number, string>()
+  const sessionUid = new Map<number, string>()
+
+  for (const row of data.students) if (row.uid) studentUid.set(row.id, row.uid)
+  for (const row of data.papers) if (row.uid) paperUid.set(row.id, row.uid)
+  for (const row of data.knowledge) if (row.uid) knowledgeUid.set(row.id, row.uid)
+  for (const row of data.questions) if (row.uid) questionUid.set(row.id, row.uid)
+  for (const row of data.sessions) if (row.uid) sessionUid.set(row.id, row.uid)
+
+  const ref = (map: Map<number, string>, id: number | null | undefined): string | null =>
+    id == null ? null : map.get(id) ?? null
+
+  const snapshot: SyncSnapshot = {
+    format: 'cuoti-sync',
+    version: 1,
+    deviceId,
+    createdAt: new Date().toISOString(),
+    counts: {},
+    students: data.students.map((row) => {
+      const { id, ...rest } = row
+      return { uid: row.uid!, ...plain(rest) }
+    }),
+    knowledge: data.knowledge.map((row) => {
+      const { id, parent_id, ...rest } = row
+      return { uid: row.uid!, ...plain(rest), parentUid: ref(knowledgeUid, parent_id) }
+    }),
+    papers: data.papers.map((row) => {
+      const { id, student_id, ...rest } = row
+      return { uid: row.uid!, ...plain(rest), studentUid: ref(studentUid, student_id) }
+    }),
+    questions: data.questions.map((row) => {
+      const { id, paper_id, student_id, source, ...rest } = row
+      const sourceRest = source ? plain({ ...source }) : null
+      const paperIdInSource = source?.paper_id ?? null
+      return {
+        uid: row.uid!,
+        ...plain(rest),
+        paperUid: ref(paperUid, paper_id),
+        studentUid: ref(studentUid, student_id),
+        source: sourceRest
+          ? { ...sourceRest, paper_id: null, sourcePaperUid: ref(paperUid, paperIdInSource) }
+          : null
+      }
+    }),
+    sessions: data.sessions.map((row) => {
+      const { id, student_id, question_ids, ...rest } = row
+      return {
+        uid: row.uid!,
+        ...plain(rest),
+        studentUid: ref(studentUid, student_id),
+        questionUids: (question_ids ?? []).map((qid) => questionUid.get(qid) ?? null)
+      }
+    }),
+    attempts: data.attempts.map((row) => {
+      const { id, session_id, question_id, student_id, ...rest } = row
+      return {
+        uid: row.uid!,
+        ...plain(rest),
+        sessionUid: ref(sessionUid, session_id),
+        questionUid: ref(questionUid, question_id),
+        studentUid: ref(studentUid, student_id)
+      }
+    }),
+    settings: plain(data.settings) as SyncSettingsBlob
+  }
+
+  snapshot.counts = countsOf(snapshot)
+  return snapshot
+}
+
+/** 浏览器端对象可能是 Vue 响应式代理，写库/序列化前统一转纯 JSON */
+export function plain<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T
+}
+
+export function countsOf(snapshot: SyncSnapshot): Record<string, number> {
+  const counts: Record<string, number> = {}
+  for (const store of SYNC_STORES) counts[store] = snapshot[store].length
+  return counts
+}
+
+export class SnapshotFormatError extends Error {}
+
+/**
+ * 解析远端文件。
+ * 容错策略：结构性问题直接报错（不猜），单行问题只丢该行，保证不会写坏本地库。
+ */
+export function parseSnapshot(input: unknown): SyncSnapshot {
+  let value = input
+  if (typeof input === 'string') {
+    try {
+      value = JSON.parse(input)
+    } catch {
+      throw new SnapshotFormatError('远端文件不是合法的 JSON，可能不是知错生成的快照')
+    }
+  }
+  if (!value || typeof value !== 'object') throw new SnapshotFormatError('远端快照内容为空')
+  const raw = value as Record<string, unknown>
+  if (raw.format !== 'cuoti-sync') {
+    throw new SnapshotFormatError('远端文件不是知错同步快照（format 不匹配）')
+  }
+  if (Number(raw.version) !== 1) {
+    throw new SnapshotFormatError(`远端快照版本 ${String(raw.version)} 不受支持，请升级应用`)
+  }
+
+  const snapshot = emptySnapshot(typeof raw.deviceId === 'string' ? raw.deviceId : 'unknown')
+  snapshot.createdAt = typeof raw.createdAt === 'string' ? raw.createdAt : new Date().toISOString()
+
+  for (const store of SYNC_STORES) {
+    const rows = raw[store]
+    if (rows == null) continue
+    if (!Array.isArray(rows)) throw new SnapshotFormatError(`远端快照的 ${store} 字段结构不正确`)
+    const seen = new Set<string>()
+    const kept: SyncRow[] = []
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue
+      const uid = (row as SyncRow).uid
+      if (typeof uid !== 'string' || !uid.trim()) continue
+      if (seen.has(uid)) continue
+      seen.add(uid)
+      kept.push({ ...(row as SyncRow), uid })
+    }
+    snapshot[store] = kept
+  }
+
+  const settings = raw.settings
+  snapshot.settings =
+    settings && typeof settings === 'object' ? (plain(settings) as SyncSettingsBlob) : null
+  snapshot.counts = countsOf(snapshot)
+  return snapshot
+}
+
+export function indexOf(snapshot: SyncSnapshot): Record<SyncStore, Map<string, SyncRow>> {
+  const index = {} as Record<SyncStore, Map<string, SyncRow>>
+  for (const store of SYNC_STORES) index[store] = new Map(snapshot[store].map((row) => [row.uid, row]))
+  return index
+}
+
+export const SETTINGS_UID = 'app-settings'
+
+export function hashesOf(snapshot: SyncSnapshot): Record<string, Record<string, string>> {
+  const hashes: Record<string, Record<string, string>> = {}
+  for (const store of SYNC_STORES) {
+    const bucket: Record<string, string> = {}
+    for (const row of snapshot[store]) bucket[row.uid] = hashValue(row)
+    hashes[store] = bucket
+  }
+  hashes.settings = snapshot.settings ? { [SETTINGS_UID]: hashValue(snapshot.settings) } : {}
+  return hashes
+}
+
+export function serializeSnapshot(snapshot: SyncSnapshot): string {
+  // 不排序键：快照按固定顺序生成，人工排查时更接近数据原貌
+  return JSON.stringify(snapshot, null, 1)
+}
+
+export function snapshotSize(snapshot: SyncSnapshot): number {
+  return stableStringify(snapshot).length
+}

@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod storage;
+mod webdav;
 
 fn main() {
     tauri::Builder::default()
+        .manage(storage::DbState::default())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             storage::storage_state,
@@ -18,7 +20,8 @@ fn main() {
             storage::file_save,
             storage::file_read,
             storage::file_remove,
-            storage::write_file_at
+            storage::write_file_at,
+            webdav::webdav_request
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -1,15 +1,19 @@
 {
-  "name": "study-si",
+  "name": "cuoti",
   "private": true,
-  "version": "2.1.0",
+  "version": "0.6.1",
   "type": "module",
-  "description": "AI 智能题库工具 - 面向中小学教师的桌面端题库工具",
+  "description": "知错 · 一对一错题本（错题录入、分类检索、练习测试、学情统计）",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
     "type-check": "vue-tsc --noEmit",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "check:sync": "esbuild scripts/sync-check.ts --bundle --platform=node --format=cjs --target=node18 --outfile=.tmp-check/sync-check.cjs --log-level=warning && node .tmp-check/sync-check.cjs",
+    "fake:dav": "node scripts/fake-webdav.mjs 5178",
+    "pack:src": "node scripts/pack-source.mjs",
+    "build:mac": "bash build-mac.sh"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.12.4",
