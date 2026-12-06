@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 
 /// 请求体上限：快照含题目图片，几万道题也就几十 MB；超过 64MB 直接拒绝，避免内存翻倍
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
-const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+// 前端一定会显式传 timeoutMs（设置里可选 30/60/120 秒），这里只是兜底；
+// 30 秒对「整份含图片的快照」偏紧，兜底放宽到 60 秒
+const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]

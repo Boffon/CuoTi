@@ -1,5 +1,6 @@
 import { repositories } from '../db'
-import type { AppSettings } from '../types'
+import type { AppSettings, LayoutCols } from '../types'
+import { normalizeLayoutCols } from '../utils/layoutMode'
 import { state, ui } from './state'
 
 /**
@@ -24,4 +25,15 @@ export async function setActiveStudent(studentId: number | null): Promise<void> 
   if (ui.activeStudentId === studentId) return
   ui.activeStudentId = studentId
   await saveSettings({ activeStudentId: studentId })
+}
+
+/**
+ * 切换列表版式（每行 1/2/4 列）。
+ * 先改内存让界面立刻重排，再落库记住；写盘失败也不回滚——版式只是显示偏好。
+ */
+export async function setLayoutCols(cols: LayoutCols): Promise<void> {
+  const next = normalizeLayoutCols(cols)
+  if (ui.layoutCols === next) return
+  ui.layoutCols = next
+  await saveSettings({ layoutCols: next })
 }

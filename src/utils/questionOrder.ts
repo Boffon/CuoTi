@@ -56,6 +56,35 @@ export function orderQuestions<T extends OrderableQuestion>(
   return decorated.map((item) => item.question)
 }
 
+/** 题库列表排序：默认最新优先 */
+export type BankSortMode = 'new' | 'order' | 'difficulty'
+
+/**
+ * 错题本列表排序。
+ *
+ * - new：按录入时间倒序（created_at 最新在前），同一毫秒按 id 倒序，保证新题稳定排在最前；
+ * - order：按录入顺序正序（旧→新），仅在用户主动切换时使用；
+ * - difficulty：难度从高到低，同难度按录入顺序，再按 id 兜底。
+ *
+ * 只返回新数组，不修改原列表；排序仅影响界面展示，不改动 question.order。
+ */
+export function sortBankQuestions<T extends Pick<Question, 'id' | 'created_at' | 'difficulty' | 'order'>>(
+  questions: T[],
+  mode: BankSortMode
+): T[] {
+  const list = [...questions]
+  if (mode === 'new') {
+    list.sort((a, b) => (b.created_at ?? '').localeCompare(a.created_at ?? '') || b.id - a.id)
+    return list
+  }
+  if (mode === 'difficulty') {
+    list.sort((a, b) => b.difficulty - a.difficulty || a.order - b.order || a.id - b.id)
+    return list
+  }
+  list.sort((a, b) => a.order - b.order || a.id - b.id)
+  return list
+}
+
 /** Fisher–Yates；可注入随机源，便于测试与复现 */
 export function shuffledIds(ids: number[], random: () => number = Math.random): number[] {
   const result = [...ids]

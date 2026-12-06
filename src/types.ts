@@ -256,10 +256,19 @@ export interface AiSettings {
   extraHeaders?: Record<string, string>
 }
 
+/**
+ * 卡片版式：每行 1 / 2 / 4 列。
+ * 这里存的是「用户想要几列」，实际渲染列数由可用宽度决定（见 utils/layoutMode.ts），
+ * 窄窗口会自动降级，避免卡片被压扁。
+ */
+export type LayoutCols = 1 | 2 | 4
+
 export interface AppSettings {
   ai: AiSettings
   /** 上次选中的学员，启动时恢复 */
   activeStudentId?: number | null
+  /** 列表版式偏好（错题本 / 学员页共用），本机记住，不参与同步 */
+  layoutCols?: LayoutCols
   /**
    * @deprecated 旧的天级间隔，仅用于兼容老数据，不再参与排程。
    * 新排程见 lessonIntervalDays + reviewLessonSteps（按「课次」而非「天」）。
@@ -286,6 +295,8 @@ export interface WebdavSettings {
   password: string
   /** 快照文件名，相对上面的地址 */
   remotePath: string
+  /** 单次请求超时（毫秒）；缺省 60s，题库大/上行慢时可在设置里调到 120s */
+  timeoutMs?: number
   /** 自签名证书时忽略校验 */
   insecure: boolean
   /** 本机标识，用于快照溯源，不影响合并 */

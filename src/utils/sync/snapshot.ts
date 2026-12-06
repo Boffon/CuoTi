@@ -115,17 +115,40 @@ export function countsOf(snapshot: SyncSnapshot): Record<string, number> {
 
 export class SnapshotFormatError extends Error {}
 
+/** 出错时附上「看到的开头」，方便用户判断远端到底是什么东西 */
+function peek(body: string): string {
+  const flat = body.replace(/\s+/g, ' ').trim()
+  const head = flat.slice(0, 32)
+  return flat.length > 32 ? `${head}…` : head
+}
+
 /**
  * 解析远端文件。
  * 容错策略：结构性问题直接报错（不猜），单行问题只丢该行，保证不会写坏本地库。
+ *
+ * 报错文案要能直接指导处理，所以按「远端到底给了什么」分四类：
+ * 空文件 / 网页或目录列表 / 半截 JSON / 其它非 JSON。
  */
 export function parseSnapshot(input: unknown): SyncSnapshot {
   let value = input
   if (typeof input === 'string') {
+    // 记事本另存为 UTF-8 会加 BOM，JSON.parse 不认；先剥掉再判
+    const text = input.replace(/^\uFEFF/, '')
+    if (!text.trim()) {
+      throw new SnapshotFormatError('远端快照是空文件：上次上传可能中断了，请重新同步或用「用本地覆盖云端」重建')
+    }
     try {
-      value = JSON.parse(input)
+      value = JSON.parse(text)
     } catch {
-      throw new SnapshotFormatError('远端文件不是合法的 JSON，可能不是知错生成的快照')
+      if (/^</.test(text.trim())) {
+        throw new SnapshotFormatError('远端返回的是网页或目录列表，不是同步快照：请检查快照文件名是否漏写，地址是否指到了网页/目录')
+      }
+      if (/^[{[]/.test(text.trim())) {
+        throw new SnapshotFormatError(
+          `远端快照内容不完整（读到 ${text.length} 字节，开头「${peek(text)}」）：上次上传可能被中断，请重新同步或用「用本地覆盖云端」重建`
+        )
+      }
+      throw new SnapshotFormatError(`远端文件不是合法的 JSON（开头「${peek(text)}」），可能不是知错生成的快照`)
     }
   }
   if (!value || typeof value !== 'object') throw new SnapshotFormatError('远端快照内容为空')
@@ -171,6 +194,29 @@ export function indexOf(snapshot: SyncSnapshot): Record<SyncStore, Map<string, S
 }
 
 export const SETTINGS_UID = 'app-settings'
+
+/**
+ * 两组逐行哈希是否完全一致（用来判断「远端已经是同一份数据」，
+ * 一致就跳过上传——每次同步都全量 PUT 几十 MB 是超时的主要来源）。
+ */
+export function sameHashes(
+  a: Record<string, Record<string, string>>,
+  b: Record<string, Record<string, string>>
+): boolean {
+  const stores = Object.keys(a)
+  if (stores.length !== Object.keys(b).length) return false
+  for (const store of stores) {
+    const left = a[store]
+    const right = b[store]
+    if (!left || !right) return false
+    const uids = Object.keys(left)
+    if (uids.length !== Object.keys(right).length) return false
+    for (const uid of uids) {
+      if (left[uid] !== right[uid]) return false
+    }
+  }
+  return true
+}
 
 export function hashesOf(snapshot: SyncSnapshot): Record<string, Record<string, string>> {
   const hashes: Record<string, Record<string, string>> = {}

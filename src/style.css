@@ -760,6 +760,157 @@ button.chip:hover {
   gap: 12px;
 }
 
+/* ------------------------------------------------------------------
+   版式：每行 1 / 2 / 4 列
+   grid-template-columns 由 useGridLayout 按容器实际宽度内联写入，
+   这里只负责三档下的卡片密度——保证「排列整齐、间距合理」。
+   ------------------------------------------------------------------ */
+.layout-grid {
+  display: grid;
+  gap: 12px;
+  align-items: stretch;
+  min-width: 0;
+}
+
+/* 单列：卡片改为横排（图左、文右），一屏一道题，读起来不空 */
+.layout-grid.cols-1 .q-card {
+  flex-direction: row;
+  align-items: stretch;
+}
+.layout-grid.cols-1 .q-thumb {
+  width: 240px;
+  flex: 0 0 240px;
+  height: auto;
+  min-height: 152px;
+  border-bottom: 0;
+  border-right: 1px solid var(--border);
+}
+.layout-grid.cols-1 .q-body {
+  padding: 13px 15px 14px;
+  gap: 7px;
+  /* 单列卡片比双列高，内容整体居中才不会出现「题干在上、标签贴底」的大空洞 */
+  justify-content: center;
+}
+.layout-grid.cols-1 .q-meta {
+  margin-top: 6px;
+}
+.layout-grid.cols-1 .q-text {
+  font-size: 13px;
+  line-height: 1.6;
+  -webkit-line-clamp: 3;
+  min-height: 0;
+}
+/* 没有原图的题，单列下不必留一块灰底 */
+.layout-grid.cols-1 .q-card.no-thumb .q-thumb {
+  display: none;
+}
+
+/* 四列：紧凑档，缩图高、收内边距、标签降一号字，仍保持同一行等高 */
+.layout-grid.cols-4 .q-thumb {
+  height: 104px;
+}
+.layout-grid.cols-4 .q-body {
+  padding: 8px 9px 9px;
+  gap: 4px;
+}
+.layout-grid.cols-4 .q-text {
+  font-size: 11.5px;
+  line-height: 1.5;
+  min-height: 34px;
+}
+.layout-grid.cols-4 .q-meta {
+  gap: 4px;
+}
+.layout-grid.cols-4 .q-meta .badge,
+.layout-grid.cols-4 .q-meta .mastery-badge {
+  height: 18px;
+  padding: 0 5px;
+  font-size: 10px;
+}
+.layout-grid.cols-4 .q-meta .chip {
+  height: 18px;
+  padding: 0 6px;
+  font-size: 10px;
+  max-width: 86px;
+}
+.layout-grid.cols-4 .q-source {
+  font-size: 10px;
+  padding-top: 4px;
+  margin-top: 1px;
+}
+
+/* 卡片内标签统一尺寸，避免被模板内联样式写死、切档时改不动 */
+.q-meta .chip {
+  height: 20px;
+  font-size: 11px;
+  max-width: 116px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-meta .chip.err-chip {
+  max-width: 110px;
+}
+
+/* 版式切换器 */
+.layout-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+.layout-switch-label {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.layout-switch-group {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  background: #f0f2f8;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.layout-switch-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s, box-shadow 0.12s;
+}
+.layout-switch-btn:hover {
+  background: rgba(255, 255, 255, 0.72);
+  color: var(--text-2);
+}
+.layout-switch-btn.active {
+  background: #fff;
+  color: var(--accent-dark);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(22, 28, 45, 0.12);
+}
+.layout-switch-btn:focus-visible {
+  outline: 2px solid rgba(79, 70, 229, 0.35);
+  outline-offset: 1px;
+}
+.layout-switch-note {
+  font-size: 10.5px;
+  color: var(--warning);
+  white-space: nowrap;
+}
+
+@media (max-width: 860px) {
+  .layout-switch-text {
+    display: none;
+  }
+}
+
 .q-card {
   background: #fff;
   border: 1px solid var(--border);

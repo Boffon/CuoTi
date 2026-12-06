@@ -1,5 +1,6 @@
 import { reactive } from 'vue'
-import { DEFAULT_LESSON_INTERVAL_DAYS, DEFAULT_REVIEW_LESSON_STEPS, type AppSettings, type Attempt, type KnowledgePoint, type Paper, type PracticeSession, type Question, type Region, type Student } from '../types'
+import { DEFAULT_LESSON_INTERVAL_DAYS, DEFAULT_REVIEW_LESSON_STEPS, type AppSettings, type Attempt, type KnowledgePoint, type LayoutCols, type Paper, type PracticeSession, type Question, type Region, type Student } from '../types'
+import { DEFAULT_SYNC_TIMEOUT_MS } from '../utils/webdav'
 
 export type ViewKey = 'students' | 'import' | 'cut' | 'bank' | 'practice' | 'stats' | 'export' | 'settings'
 
@@ -32,6 +33,8 @@ export interface UiState {
   exportIds: number[]
   /** 独立的复习勾选集合；与导出勾选分离，避免一次复习改动导出清单 */
   reviewIds: number[]
+  /** 列表版式：每行 1 / 2 / 4 列（跨页面共用一份偏好，随设置持久化） */
+  layoutCols: LayoutCols
   bankKeyword: string
   /** 每份试卷最后浏览的页码，切换视图/试卷后恢复 */
   cutPageByPaper: Record<number, number>
@@ -56,12 +59,15 @@ export const defaultSettings: AppSettings = {
   activeStudentId: null,
   lessonIntervalDays: DEFAULT_LESSON_INTERVAL_DAYS,
   reviewLessonSteps: DEFAULT_REVIEW_LESSON_STEPS,
+  // 默认双列：和改造前 auto-fill（正文 ~700px 时正好两列）视觉一致
+  layoutCols: 2,
   // WebDAV 默认空配置：字段先占位，设置页才有一个可编辑、可校验的对象
   webdav: {
     url: '',
     username: '',
     password: '',
     remotePath: 'cuoti-sync.json',
+    timeoutMs: DEFAULT_SYNC_TIMEOUT_MS,
     insecure: false
   }
 }
@@ -85,6 +91,7 @@ export const ui = reactive<UiState>({
   pendingPaperId: null,
   exportIds: [],
   reviewIds: [],
+  layoutCols: 2,
   bankKeyword: '',
   cutPageByPaper: {},
   pendingAnswers: [],

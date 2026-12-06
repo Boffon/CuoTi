@@ -37,7 +37,7 @@ import { db } from '../db'
 import { PROVIDER_PRESETS, listModels, testConnection } from '../utils/ai'
 import { disposeAllSources } from '../utils/source'
 import { changeDataDir, getStorageState, openDataDir } from '../utils/storage'
-import { checkRemotePath, checkWebdavUrl, DEFAULT_REMOTE_PATH } from '../utils/webdav'
+import { checkRemotePath, checkWebdavUrl, DEFAULT_REMOTE_PATH, SYNC_TIMEOUT_OPTIONS } from '../utils/webdav'
 import { SYNC_STORE_LABELS } from '../utils/sync/types'
 import { toast } from '../composables/toast'
 
@@ -86,6 +86,7 @@ function davSnapshot() {
     username: dav.username,
     password: dav.password,
     remotePath: dav.remotePath,
+    timeoutMs: dav.timeoutMs,
     insecure: dav.insecure
   }
 }
@@ -428,7 +429,8 @@ onMounted(() => {
             <div class="section-title"><CloudUpload :size="16" style="color: var(--accent)" /> WebDAV 同步</div>
             <div class="hint" style="margin-bottom: 14px">
               同步到你自己的 WebDAV 目录（坚果云、Nextcloud、群晖、自建 NAS 都行）。点「立即同步」即可完成一次往返：
-              先拉取远端快照，与本机逐行合并，再把合并结果写回并上传。
+              先拉取远端快照，与本机逐行合并，再把合并结果写回并上传。云端已经是同一份数据时会跳过上传；
+              若远端文件损坏（提示不是合法 JSON），用右下角「用本地覆盖云端」重建。
             </div>
 
             <div class="field">
@@ -469,6 +471,16 @@ onMounted(() => {
                 <input v-model="dav.remotePath" class="input" :placeholder="DEFAULT_REMOTE_PATH" spellcheck="false" />
                 <div class="hint" style="margin-top: 4px">两台设备请填同一个文件名</div>
               </div>
+              <div class="field">
+                <label class="label">请求超时</label>
+                <select v-model.number="dav.timeoutMs" class="select">
+                  <option v-for="ms in SYNC_TIMEOUT_OPTIONS" :key="ms" :value="ms">{{ ms / 1000 }} 秒</option>
+                </select>
+                <div class="hint" style="margin-top: 4px">题库含题目图片、每次要整份上传；上行慢或云盘慢时调到 120 秒</div>
+              </div>
+            </div>
+
+            <div class="row-2">
               <div class="field">
                 <label class="label">自签名证书</label>
                 <label class="dav-check">

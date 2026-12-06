@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, toRef, watch } from 'vue'
 import {
   ArrowRight,
   Brain,
@@ -22,9 +22,11 @@ import {
 } from 'lucide-vue-next'
 import AppModal from '../components/AppModal.vue'
 import ContentEditor from '../components/ContentEditor.vue'
+import LayoutSwitch from '../components/LayoutSwitch.vue'
 import QuestionPaperView from '../components/QuestionPaperView.vue'
 import QuickShotDialog from '../components/QuickShotDialog.vue'
 import SubjectInput from '../components/SubjectInput.vue'
+import { useGridLayout } from '../composables/useGridLayout'
 import {
   addKnowledgePoint,
   batchLayout,
@@ -35,6 +37,7 @@ import {
   paperOf,
   quickIndexOf,
   removePendingAnswer,
+  setLayoutCols,
   state,
   ui,
   updateQuestion,
@@ -58,7 +61,8 @@ import { answerTag, questionTag, quickTag, subjectName } from '../utils/label'
 import { answerSourceLabel, hasAnswerContent, isImageOnlyAnswer } from '../utils/answer'
 import { compressImage } from '../utils/image'
 import { invertIdSelection, selectAllIds, toggleIdSelection } from '../utils/selection'
-import { COMMON_SUBJECTS, DIFFICULTY_LABELS, MASTERY_META, QUESTION_TYPES, TYPE_BADGE_CLASS, GRADES, DEFAULT_ERROR_TAGS, type AnswerBlock, type AttemptResult, type ContentDoc, type Mastery, type Question } from '../types'
+import { sortBankQuestions, type BankSortMode } from '../utils/questionOrder'
+import { COMMON_SUBJECTS, DIFFICULTY_LABELS, MASTERY_META, QUESTION_TYPES, TYPE_BADGE_CLASS, GRADES, DEFAULT_ERROR_TAGS, type AnswerBlock, type AttemptResult, type ContentDoc, type LayoutCols, type Mastery, type Question } from '../types'
 
 const keyword = ref(ui.bankKeyword || '')
 const filterSubject = ref('')
@@ -73,10 +77,21 @@ const filterStudent = ref(ui.activeStudentId == null ? '' : String(ui.activeStud
 const filterErrorTag = ref('')
 const filterMastery = ref('')
 const filterDetached = ref(false)
-const sortBy = ref<'order' | 'new' | 'difficulty'>('order')
+// 默认最新优先：刚录入的错题总在第一页最前面，不用翻到末尾找
+const sortBy = ref<BankSortMode>('new')
 
 const pageIndex = ref(1)
 const pageSize = 24
+
+/**
+ * 版式（每行 1/2/4 列）：读到全局偏好，改了立刻回流到设置并落库。
+ * 卡片最小可读宽度 232px——四列装不下时 useGridLayout 会自动降到两列。
+ */
+const layoutCols = computed<LayoutCols>({
+  get: () => ui.layoutCols,
+  set: (value) => void setLayoutCols(value)
+})
+const { gridEl, cols: gridCols, gridClass, gridStyle } = useGridLayout(layoutCols, { two: 232, four: 168 })
 const draft = ref<Question | null>(null)
 const dirty = ref(false)
 const saving = ref(false)
@@ -264,9 +279,7 @@ const filtered = computed(() => {
     }
     return true
   })
-  if (sortBy.value === 'new') return [...list].sort((a, b) => b.created_at.localeCompare(a.created_at))
-  if (sortBy.value === 'difficulty') return [...list].sort((a, b) => b.difficulty - a.difficulty || a.order - b.order)
-  return [...list].sort((a, b) => a.order - b.order)
+  return sortBankQuestions(list, sortBy.value)
 })
 
 const totalPages = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageSize)))
@@ -293,6 +306,15 @@ const unrecognizedQuestions = computed(() => filtered.value.filter((q) => !hasCo
 watch(filtered, () => {
   pageIndex.value = Math.min(pageIndex.value, totalPages.value)
 })
+
+// 新录入的题会排在「最新优先」第一位；题目数增加时回到第一页，
+// 避免用户还停在第 N 页、看不到刚录的题
+watch(
+  () => state.questions.length,
+  (next, prev) => {
+    if (next > prev) pageIndex.value = 1
+  }
+)
 
 watch(subjectOptions, (options) => {
   if (filterSubject.value && !options.includes(filterSubject.value)) filterSubject.value = ''
@@ -507,7 +529,7 @@ function resetFilters() {
   filterErrorTag.value = ''
   filterMastery.value = ''
   filterDetached.value = false
-  sortBy.value = 'order'
+  sortBy.value = 'new'
   pageIndex.value = 1
 }
 
@@ -1159,8 +1181,8 @@ onBeforeUnmount(() => {
             <option v-for="p in state.papers" :key="p.id" :value="String(p.id)">{{ p.title }}</option>
           </select>
           <select v-model="sortBy" class="select filter-select" style="width: 116px">
-            <option value="order">按录入顺序</option>
             <option value="new">最新优先</option>
+            <option value="order">按录入顺序（旧→新）</option>
             <option value="difficulty">难度从高到低</option>
           </select>
           <button v-if="hasFilters" class="btn btn-ghost btn-sm" @click="resetFilters"><RotateCcw :size="12" /> 重置筛选</button>
@@ -1206,10 +1228,13 @@ onBeforeUnmount(() => {
           共 <strong style="color: var(--text)">{{ filtered.length }}</strong> 道题
           <span v-if="ui.exportIds.length"> · 已选 {{ ui.exportIds.length }} 道</span>
         </div>
-        <div v-if="batchLayout.running" class="hint" style="display: flex; align-items: center; gap: 6px">
-          <Loader2 :size="12" class="spin" /> 正在识别 {{ batchLayout.current || '…' }}（{{ batchLayout.done }}/{{ batchLayout.total }}）
+        <div class="list-tools">
+          <div v-if="batchLayout.running" class="hint" style="display: flex; align-items: center; gap: 6px">
+            <Loader2 :size="12" class="spin" /> 正在识别 {{ batchLayout.current || '…' }}（{{ batchLayout.done }}/{{ batchLayout.total }}）
+          </div>
+          <div v-else-if="filtered.length" class="hint">第 {{ (pageIndex - 1) * pageSize + 1 }}–{{ Math.min(pageIndex * pageSize, filtered.length) }} 条</div>
+          <LayoutSwitch v-model="layoutCols" :effective="gridCols" />
         </div>
-        <div v-else-if="filtered.length" class="hint">第 {{ (pageIndex - 1) * pageSize + 1 }}–{{ Math.min(pageIndex * pageSize, filtered.length) }} 条</div>
       </div>
 
       <div class="bank-content">
@@ -1227,7 +1252,7 @@ onBeforeUnmount(() => {
           <button class="btn" @click="resetFilters"><RotateCcw :size="14" /> 重置筛选</button>
         </div>
 
-        <div v-else class="q-grid">
+        <div v-else ref="gridEl" class="q-grid layout-grid" :class="gridClass" :style="gridStyle">
           <div
             v-for="question in paged"
             :key="question.id"
@@ -1235,7 +1260,8 @@ onBeforeUnmount(() => {
             :class="{
               selected: ui.exportIds.includes(question.id),
               editing: !activePending && ui.activeQuestionId === question.id,
-              'answer-target': !!activePending && answerPickTargetId === question.id
+              'answer-target': !!activePending && answerPickTargetId === question.id,
+              'no-thumb': !question.image
             }"
             @click="onQuestionCardClick(question)"
           >
@@ -1250,10 +1276,10 @@ onBeforeUnmount(() => {
               <div class="q-text" v-html="question.text ? highlight(snippet(question.text)) : '<span style=\'color:#a2a9b8\'>（图片题 · 导出按原图排版）</span>'"></div>
               <div class="q-meta">
                 <span class="badge" :class="TYPE_BADGE_CLASS[question.question_type] || 'badge-gray'">{{ question.question_type }}</span>
-                <span class="chip" style="height: 20px; font-size: 11px">
+                <span class="chip">
                   <Star :size="10" /> 难度 {{ question.difficulty }}
                 </span>
-                <span v-if="question.knowledge.length" class="chip" style="height: 20px; font-size: 11px; max-width: 116px; overflow: hidden; text-overflow: ellipsis">
+                <span v-if="question.knowledge.length" class="chip">
                   <Tag :size="10" /> {{ question.knowledge[0] }}{{ question.knowledge.length > 1 ? ` +${question.knowledge.length - 1}` : '' }}
                 </span>
                 <span v-if="hasAnswerContent(question)" class="badge badge-amber" :title="answerSourceLabel(question)">
@@ -1265,7 +1291,6 @@ onBeforeUnmount(() => {
                 <span
                   v-if="question.error_tags.length"
                   class="chip err-chip"
-                  style="height: 20px; font-size: 11px; max-width: 110px; overflow: hidden; text-overflow: ellipsis"
                   :title="question.error_tags.join('、')"
                 >
                   {{ question.error_tags[0] }}{{ question.error_tags.length > 1 ? ` +${question.error_tags.length - 1}` : '' }}
@@ -1767,10 +1792,20 @@ onBeforeUnmount(() => {
   gap: 10px;
   padding: 10px 18px 0;
 }
+.list-tools {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
 .bank-content {
   flex: 1;
   overflow: auto;
   padding: 12px 18px 24px;
+  /* 预留滚动条宽度，避免「列数变多→出现滚动条→宽度变化→列数回退」的来回抖动 */
+  scrollbar-gutter: stable;
 }
 .q-card.editing {
   border-color: #6366f1;

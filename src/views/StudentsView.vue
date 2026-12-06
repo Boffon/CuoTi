@@ -2,14 +2,23 @@
 import { computed, reactive, ref } from 'vue'
 import { ArrowRight, CalendarClock, CheckCircle2, Pencil, Plus, Target, Trash2, UserRound, Users } from 'lucide-vue-next'
 import AppModal from '../components/AppModal.vue'
-import { createStudent, deleteStudent, nextLessonDate, setActiveStudent, state, ui, updateStudent, visibleStudents } from '../store'
+import LayoutSwitch from '../components/LayoutSwitch.vue'
+import { useGridLayout } from '../composables/useGridLayout'
+import { createStudent, deleteStudent, nextLessonDate, setActiveStudent, setLayoutCols, state, ui, updateStudent, visibleStudents } from '../store'
 import { toast } from '../composables/toast'
-import { GRADES, type Student } from '../types'
+import { GRADES, type LayoutCols, type Student } from '../types'
 import { isDue } from '../utils/practice'
 
 const students = computed(() => visibleStudents())
 const archived = computed(() => state.students.filter((s) => s.archived))
 const showArchived = ref(false)
+
+/** 学员卡片同样跟随全局版式；最小可读宽度 300px，四列只在够宽时才会真的排四列 */
+const layoutCols = computed<LayoutCols>({
+  get: () => ui.layoutCols,
+  set: (value) => void setLayoutCols(value)
+})
+const { gridEl, cols: gridCols, gridClass, gridStyle } = useGridLayout(layoutCols, { two: 300, four: 236 })
 
 const formOpen = ref(false)
 const editing = ref<Student | null>(null)
@@ -150,7 +159,10 @@ function percent(part: number, total: number): string {
         <div>
           <p>一个学员就是一本错题本。录卷时选学员，之后题库、练习、统计都按学员分开看。</p>
         </div>
-        <button class="btn btn-primary" @click="openCreate"><Plus :size="14" /> 新增学员</button>
+        <div class="page-head-actions">
+          <LayoutSwitch v-model="layoutCols" :effective="gridCols" />
+          <button class="btn btn-primary" @click="openCreate"><Plus :size="14" /> 新增学员</button>
+        </div>
       </div>
 
       <div v-if="!students.length" class="empty">
@@ -160,7 +172,7 @@ function percent(part: number, total: number): string {
         <button class="btn btn-primary" @click="openCreate"><Plus :size="14" /> 新增学员</button>
       </div>
 
-      <div v-else class="student-grid">
+      <div v-else ref="gridEl" class="student-grid layout-grid" :class="gridClass" :style="gridStyle">
         <div
           v-for="row in rows"
           :key="row.student.id"
@@ -304,6 +316,8 @@ function percent(part: number, total: number): string {
 <style scoped>
 .students-page {
   overflow: auto;
+  /* 同错题本：固定滚动条占位，列数切换时宽度不跳 */
+  scrollbar-gutter: stable;
 }
 .page-head {
   display: flex;
@@ -319,10 +333,74 @@ function percent(part: number, total: number): string {
   line-height: 1.7;
   max-width: 620px;
 }
+.page-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
 .student-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
-  gap: 14px;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 12px;
+}
+/* 单列时学员卡够宽（≥760px），就转成「学员 | 统计 | 操作」三栏，
+   一张卡横跨整屏才不会显得空荡；容器不够宽则维持原来的竖排。 */
+.layout-grid.cols-1 {
+  container-type: inline-size;
+  container-name: student-cols-1;
+}
+@container student-cols-1 (min-width: 760px) {
+  .student-card {
+    display: grid;
+    grid-template-columns: 220px minmax(240px, 1fr) auto;
+    grid-template-areas:
+      'head stats actions'
+      'subj stats actions';
+    column-gap: 22px;
+    row-gap: 8px;
+    align-items: center;
+    padding: 14px 18px;
+  }
+  .student-head {
+    grid-area: head;
+  }
+  .subject-row {
+    grid-area: subj;
+    margin-top: 0;
+  }
+  .stat-row {
+    grid-area: stats;
+    margin: 0;
+    padding: 0;
+    border-top: 0;
+    border-bottom: 0;
+    border-left: 1px solid #f2f4f9;
+    border-right: 1px solid #f2f4f9;
+  }
+  .student-actions {
+    grid-area: actions;
+    flex-wrap: nowrap;
+  }
+  .student-actions .btn-icon {
+    margin-left: 0;
+  }
+}
+/* 四列紧凑档：内边距与统计数字降一档，仍保证四个统计格不换行 */
+.layout-grid.cols-4 .student-card {
+  padding: 11px 12px;
+}
+.layout-grid.cols-4 .stat-num {
+  font-size: 13.5px;
+}
+.layout-grid.cols-4 .stat-row {
+  margin: 10px 0 8px;
+  padding: 8px 0;
+}
+.layout-grid.cols-4 .student-actions {
+  flex-wrap: wrap;
 }
 .student-lesson {
   display: inline-flex;

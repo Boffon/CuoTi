@@ -1,5 +1,5 @@
 import type { ContentDoc, ContentNode } from '../types'
-import { stripSpaces, trimNumberSpaces } from './text'
+import { isOptionLine, stripSpaces, trimLineEdges, trimNumberSpaces } from './text'
 
 const WORD_JOINER = '\u2060'
 const TERMINAL = /[。！？；：]$/
@@ -120,6 +120,8 @@ export function normalizeMathSpacing(doc: ContentDoc): { doc: ContentDoc; change
 
   const content = (doc.content ?? []).map((node) => {
     if (node.type !== 'paragraph' || !node.content?.length) return node
+    // 选项行整体跳过间距收紧：选项文本里的空格要原样保留
+    if (isOptionLine(plainOf(node).trimStart())) return node
 
     const prepared: ContentNode[] = []
     for (const child of node.content) {
@@ -206,6 +208,73 @@ export function normalizeMathSpacing(doc: ContentDoc): { doc: ContentDoc; change
 }
 
 /**
+ * 选项标记：`（A）`、`(A)`、`A.`、`A、`、`A)`。
+ * 只在行首或空白/中文标点之后才算标记，避免把 `f(A)` 里的 A 当选项。
+ */
+const OPTION_MARK = /[（(]\s*[A-Da-d]\s*[)）]|[A-Da-d]\s*[.、．)）]/g
+
+function optionMarkerIndexes(text: string): number[] {
+  const indexes: number[] = []
+  OPTION_MARK.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = OPTION_MARK.exec(text))) {
+    const before = match.index === 0 ? '' : text[match.index - 1]
+    // 行首、空白、中文标点或汉字之后都算选项起点（`正确的是（A）`）；
+    // 西文字母之后不算，避免把 `f(A)` 当成选项。
+    if (match.index === 0 || /[\s\u3000，。；：、,;:（）]/.test(before) || /[\u3400-\u4dbf\u4e00-\u9fff]/.test(before)) {
+      indexes.push(match.index)
+    }
+  }
+  return indexes
+}
+
+/**
+ * 同一段落里挤了多个选项（`（A）1    （B）2`）时拆成独立段落，
+ * 每个选项独占一行，选项内部的空格原样保留。
+ * 只处理纯文本段落；含公式/图片的段落不动，避免丢节点。
+ */
+export function splitOptionParagraphs(doc: ContentDoc): { doc: ContentDoc; changed: boolean } {
+  let changed = false
+  const out: ContentNode[] = []
+
+  for (const node of doc.content ?? []) {
+    if (node.type !== 'paragraph' || !node.content?.length) {
+      out.push(node)
+      continue
+    }
+    if (!node.content.every((child) => child.type === 'text')) {
+      out.push(node)
+      continue
+    }
+    const text = node.content.map((child) => child.text ?? '').join('')
+    const marks = optionMarkerIndexes(text)
+    if (marks.length < 2) {
+      out.push(node)
+      continue
+    }
+
+    changed = true
+    const head = text.slice(0, marks[0]).replace(/[\s\u3000]+$/, '')
+    if (head.trim()) {
+      out.push({ ...node, content: [{ type: 'text', text: head }] })
+    }
+    for (let i = 0; i < marks.length; i += 1) {
+      const start = marks[i]
+      const end = i + 1 < marks.length ? marks[i + 1] : text.length
+      const segment = trimLineEdges(text.slice(start, end))
+      if (!segment) continue
+      out.push({
+        ...node,
+        attrs: { ...(node.attrs ?? {}), gapBefore: 0 },
+        content: [{ type: 'text', text: segment }]
+      })
+    }
+  }
+
+  return changed ? { doc: { ...doc, content: out }, changed: true } : { doc, changed: false }
+}
+
+/**
  * 删除文档里所有文本节点的空格字符（半角/全角/不换行），
  * 只保留原字符、标点与段落结构；空格删完变成空的文本节点直接移除。
  */
@@ -214,6 +283,15 @@ export function stripDocSpaces(doc: ContentDoc): { doc: ContentDoc; changed: boo
 
   const content = (doc.content ?? []).map((node) => {
     if (node.type !== 'paragraph' || !node.content?.length) return node
+
+    // 选项行靠空格区分选项，整段跳过去空格，只清首尾
+    if (isOptionLine(plainOf(node).trimStart())) {
+      const kept = node.content
+        .map((child) => (child.type === 'text' ? { ...child, text: trimLineEdges(child.text ?? '') } : child))
+        .filter((child) => !(child.type === 'text' && !child.text))
+      if (kept.length !== node.content.length) changed = true
+      return { ...node, content: kept }
+    }
 
     const kept: ContentNode[] = []
     for (const child of node.content) {
@@ -252,12 +330,14 @@ export function stripDocSpaces(doc: ContentDoc): { doc: ContentDoc; changed: boo
  * 而「识别内容不留空格」是硬要求，所以合并完再清一遍。
  */
 export function normalizeRecognizedDoc(doc: ContentDoc): { doc: ContentDoc; changed: boolean } {
-  const spacing = normalizeMathSpacing(doc)
+  // 先拆选项：拆分依赖原始空格，晚于间距收紧会把选项内的空格吃掉
+  const options = splitOptionParagraphs(doc)
+  const spacing = normalizeMathSpacing(options.doc)
   const stripped = stripDocSpaces(spacing.doc)
   const merged = mergeContinuationLines(stripped.doc)
   const final = stripDocSpaces(merged.doc)
   return {
     doc: final.doc,
-    changed: spacing.changed || stripped.changed || merged.changed || final.changed
+    changed: options.changed || spacing.changed || stripped.changed || merged.changed || final.changed
   }
 }

@@ -152,5 +152,7 @@ export interface SyncResult {
   pulledBytes: number
   /** 远端此前没有快照文件（首次同步） */
   firstSync: boolean
+  /** 是否真的上传了（远端已是最新时会跳过 PUT） */
+  uploaded: boolean
   durationMs: number
 }

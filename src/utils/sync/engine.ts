@@ -1,10 +1,12 @@
 import { WebdavError, assertOk, authHeader, normalizeTarget } from '../webdav'
 import { planMerge } from './merge'
 import {
+  SnapshotFormatError,
   countsOf,
   emptySnapshot,
   hashesOf,
   parseSnapshot,
+  sameHashes,
   serializeSnapshot,
   toCanonical
 } from './snapshot'
@@ -69,18 +71,52 @@ export async function runSync(port: SyncPort, transport: WebdavTransport, option
 
   const pullOnce = async (): Promise<PulledRemote> => {
     report(options.onProgress, 'pulling', '正在拉取远端快照…', 30)
-    const response = await transport.request({
-      method: 'GET',
-      url: target.fileUrl,
-      headers: commonHeaders,
-      timeoutMs
-    })
+    let response: WebdavResponse
+    try {
+      response = await transport.request({
+        method: 'GET',
+        url: target.fileUrl,
+        headers: commonHeaders,
+        timeoutMs
+      })
+    } catch (error) {
+      if (error instanceof WebdavError && error.kind === 'timeout') {
+        throw new WebdavError(
+          'timeout',
+          `拉取超时（${Math.round(timeoutMs / 1000)} 秒）：题库较大或服务器响应慢，可把设置里的「请求超时」调到 120 秒再试`
+        )
+      }
+      throw error
+    }
     if (response.status === 404) {
       return { snapshot: emptySnapshot(options.deviceId), exists: false, etag: null }
     }
+    // 207 也是 2xx：GET 落到目录上时服务器会回目录列表（XML），
+    // 若直接交给 JSON.parse 只会得到「不是合法 JSON」，掩盖了真正原因。
+    if (response.status === 207) {
+      throw new WebdavError(
+        'format',
+        '远端路径指向的是目录而不是文件：请检查「快照文件名」是否漏写，或目录是否已写进服务器地址',
+        207
+      )
+    }
     assertOk(response, '拉取远端快照')
+    const contentType = (response.headers['content-type'] ?? '').toLowerCase()
+    if (contentType.includes('text/html') || contentType.includes('application/xml')) {
+      throw new WebdavError(
+        'format',
+        `远端返回的是网页或目录列表（Content-Type: ${contentType}），不是同步快照：地址可能指到了网盘首页/分享页，或快照文件名写错`
+      )
+    }
     const etag = response.headers.etag ?? response.headers['x-etag'] ?? null
-    const snapshot = parseSnapshot(response.body)
+    let snapshot
+    try {
+      snapshot = parseSnapshot(response.body)
+    } catch (error) {
+      // 归到 format 类，界面才会给出「覆盖云端重建」这种对症提示
+      if (error instanceof SnapshotFormatError) throw new WebdavError('format', error.message)
+      throw error
+    }
     return { snapshot, exists: true, etag }
   }
 
@@ -88,6 +124,8 @@ export async function runSync(port: SyncPort, transport: WebdavTransport, option
   let pulled = await pullOnce()
   let plan: SyncPlan
   let pushed: WebdavResponse
+  /** 本次是否真的上传了：远端已经是同一份数据时跳过 PUT */
+  let uploaded = false
 
   for (;;) {
     report(options.onProgress, 'merging', options.overwriteRemote ? '正在整理要上传的数据…' : '正在比对两端差异…', 45)
@@ -100,23 +138,45 @@ export async function runSync(port: SyncPort, transport: WebdavTransport, option
       await port.apply(plan)
     }
 
+    // 合并结果与远端逐行哈希一致 → 远端已经是最新，不必再全量上传
+    // （题库含图片，一次 PUT 几十 MB；跳过能直接消灭「上传阶段超时」的大半场景）
+    const unchanged =
+      !options.overwriteRemote && pulled.exists && sameHashes(hashesOf(plan.merged), hashesOf(pulled.snapshot))
+
+    if (unchanged) {
+      report(options.onProgress, 'pushing', '云端已是最新，跳过上传', 90)
+      break
+    }
+
     report(options.onProgress, 'pushing', '正在上传合并结果…', 80)
     const body = serializeSnapshot(plan.merged)
-    pushed = await transport.request({
-      method: 'PUT',
-      url: target.fileUrl,
-      headers: {
-        ...commonHeaders,
-        'Content-Type': 'application/json; charset=utf-8',
-        ...(pulled.etag
-          ? { 'If-Match': pulled.etag }
-          : pulled.exists
-            ? {}
-            : { 'If-None-Match': '*' })
-      },
-      body,
-      timeoutMs
-    })
+    try {
+      pushed = await transport.request({
+        method: 'PUT',
+        url: target.fileUrl,
+        headers: {
+          ...commonHeaders,
+          'Content-Type': 'application/json; charset=utf-8',
+          ...(pulled.etag
+            ? { 'If-Match': pulled.etag }
+            : pulled.exists
+              ? {}
+              : { 'If-None-Match': '*' })
+        },
+        body,
+        timeoutMs
+      })
+    } catch (error) {
+      if (error instanceof WebdavError && error.kind === 'timeout') {
+        throw new WebdavError(
+          'timeout',
+          `上传超时（${Math.round(timeoutMs / 1000)} 秒）：云端可能留下不完整文件。` +
+            '先重试一次；若提示「远端快照内容不完整 / 不是合法 JSON」，用「用本地覆盖云端」重建，' +
+            '或把设置里的「请求超时」调到 120 秒'
+        )
+      }
+      throw error
+    }
 
     if (pushed.status === 412 && attempt === 0) {
       // 另一台设备在这几秒内改动了远端：重新拉一次再合并，最多重试一次
@@ -126,6 +186,7 @@ export async function runSync(port: SyncPort, transport: WebdavTransport, option
       continue
     }
     assertOk(pushed, '上传同步结果')
+    uploaded = true
     break
   }
 
@@ -142,9 +203,10 @@ export async function runSync(port: SyncPort, transport: WebdavTransport, option
   return {
     report: plan.report,
     snapshot: plan.merged,
-    pushedBytes: serializeSnapshot(plan.merged).length,
+    pushedBytes: uploaded ? serializeSnapshot(plan.merged).length : 0,
     pulledBytes: pulled.exists ? JSON.stringify(pulled.snapshot).length : 0,
     firstSync: !pulled.exists,
+    uploaded,
     durationMs: Date.now() - startedAt
   }
 }

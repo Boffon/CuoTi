@@ -1,6 +1,6 @@
 import katex from 'katex'
 import 'katex/contrib/mhchem'
-import { normalizeTextSpacing, stripSpaces } from './text'
+import { normalizeTextBlock } from './text'
 
 /** 公式定界符：$$...$$ / \[...\] / $...$ / \(...\) */
 const DELIMITER_PATTERN = /\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\$([^$\n]+?)\$|\\\(([\s\S]+?)\\\)/g
@@ -143,7 +143,7 @@ function renderLine(line: string): string {
 /** 把纯文本答案渲染为带 KaTeX 公式的 HTML：支持 $...$、$$...$$、\(...\)、\[...\] 与裸 LaTeX */
 export function renderMathText(input: string): string {
   if (!input || !input.trim()) return ''
-  return stripSpaces(normalizeTextSpacing(input))
+  return normalizeTextBlock(input)
     .replace(/\r\n/g, '\n')
     .split('\n')
     .map((line) => renderLine(line))

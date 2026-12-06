@@ -5,6 +5,7 @@ import { DEFAULT_LESSON_INTERVAL_DAYS, DEFAULT_REVIEW_LESSON_STEPS, type AppSett
 import { defaultSettings, resetBatchLayout, state, ui } from './state'
 import { saveSettings, setActiveStudent } from './settings'
 import { normalizeLoadedQuestion } from './questions'
+import { normalizeLayoutCols } from '../utils/layoutMode'
 
 export * from './state'
 export * from './students'
@@ -87,6 +88,8 @@ export async function initStore(): Promise<void> {
   state.sessions = sessions.sort((a, b) => b.started_at.localeCompare(a.started_at))
   state.attempts = attempts.sort((a, b) => a.created_at.localeCompare(b.created_at))
   state.settings = mergeSettings(settings)
+  // 版式偏好跟着设置走；老数据没有这个字段就落到默认双列
+  ui.layoutCols = normalizeLayoutCols(state.settings.layoutCols)
 
   await cleanupLegacyPresetKnowledge()
 

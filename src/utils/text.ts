@@ -82,6 +82,49 @@ export function stripSpaces(text: string): string {
   return out
 }
 
+/** 选项行：以（A）/A. /A、/A) 开头（允许前导空白） */
+const OPTION_PREFIX = /^[ \t\u3000]*[（(]?[A-Da-d][)）.、．]/
+
+/** 判断一行是否选择题选项（用于「去空格」时豁免选项文本） */
+export function isOptionLine(text: string): boolean {
+  return OPTION_PREFIX.test(text)
+}
+
+/** 去掉一行首尾的横向空白（选项行内部空格保留） */
+export function trimLineEdges(text: string): string {
+  return text.replace(/^[ \t\u3000\u00a0]+/, '').replace(/[ \t\u3000\u00a0]+$/, '')
+}
+
+/**
+ * 按行去空格，但**选项行整行保留内部空格**。
+ *
+ * 选择题的选项靠空格区分不同选项与间隔，全删会把「（A）甲（B）乙」粘成一团；
+ * 这里只清普通正文行，选项行仅去掉首尾空白。
+ */
+export function stripSpacesKeepingOptions(text: string): string {
+  if (!text) return ''
+  return text
+    .split('\n')
+    .map((line) => (isOptionLine(line) ? trimLineEdges(line) : stripSpaces(line)))
+    .join('\n')
+}
+
+/**
+ * 单行的统一处理：
+ * - 选项行只清首尾，内部空格原样保留（选择题选项靠空格区分）；
+ * - 其他行先收紧公式/数字间距，再删除全部空格。
+ */
+export function normalizeLineSpacing(line: string): string {
+  if (isOptionLine(line)) return trimLineEdges(line)
+  return stripSpaces(normalizeTextSpacing(line))
+}
+
+/** 多行文本逐行处理，保留原有换行 */
+export function normalizeTextBlock(text: string): string {
+  if (!text) return ''
+  return text.split('\n').map(normalizeLineSpacing).join('\n')
+}
+
 /** 统一分点编号：把 1）/(1/1、/1. 等写成完整的（1），避免出现只有一半括号 */
 export function normalizeNumberedList(text: string): string {
   return text

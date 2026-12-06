@@ -2,7 +2,17 @@ import { reactive } from 'vue'
 import { state } from './state'
 import { saveSettings, setActiveStudent } from './settings'
 import type { WebdavSettings } from '../types'
-import { DEFAULT_REMOTE_PATH, createTransport, describeWebdavError, checkWebdavUrl, checkRemotePath } from '../utils/webdav'
+import {
+  DEFAULT_REMOTE_PATH,
+  DEFAULT_SYNC_TIMEOUT_MS,
+  SYNC_TIMEOUT_MAX_MS,
+  SYNC_TIMEOUT_MIN_MS,
+  createTransport,
+  describeWebdavError,
+  checkWebdavUrl,
+  checkRemotePath,
+  normalizeSyncTimeout
+} from '../utils/webdav'
 import { BASELINE_KEY, dbSyncPort } from '../utils/sync/port'
 import { db } from '../db'
 import { runSync, testWebdav } from '../utils/sync/engine'
@@ -56,6 +66,9 @@ export function validateWebdavConfig(candidate?: Partial<WebdavSettings>): { ok:
   if (!config.password) return { ok: false, error: '请填写密码或应用密码' }
   const file = checkRemotePath(config.remotePath || DEFAULT_REMOTE_PATH)
   if (!file.ok) return { ok: false, error: file.error }
+  if (config.timeoutMs != null && (config.timeoutMs < SYNC_TIMEOUT_MIN_MS || config.timeoutMs > SYNC_TIMEOUT_MAX_MS)) {
+    return { ok: false, error: '请求超时应在 10–300 秒之间' }
+  }
   return { ok: true, warning: url.warning }
 }
 
@@ -73,6 +86,7 @@ export function defaultWebdav(): WebdavSettings {
     username: '',
     password: '',
     remotePath: DEFAULT_REMOTE_PATH,
+    timeoutMs: DEFAULT_SYNC_TIMEOUT_MS,
     insecure: false
   }
 }
@@ -104,11 +118,13 @@ export async function testWebdavNow(): Promise<void> {
   syncState.error = ''
   syncState.errorHint = ''
   try {
-    const transport = createTransport({ insecure: config.insecure })
+    const timeoutMs = normalizeSyncTimeout(config.timeoutMs)
+    const transport = createTransport({ insecure: config.insecure, timeoutMs })
     await testWebdav(transport, {
       url: config.url,
       username: config.username,
-      password: config.password
+      password: config.password,
+      timeoutMs
     })
     syncState.stage = 'done'
     syncState.message = '连接正常，目录可访问'
@@ -168,7 +184,8 @@ export async function runWebdavSync(options: SyncRunOptions = {}): Promise<SyncR
   }
 
   try {
-    const transport = createTransport({ insecure: config.insecure })
+    const timeoutMs = normalizeSyncTimeout(config.timeoutMs)
+    const transport = createTransport({ insecure: config.insecure, timeoutMs })
     const result = await runSync(dbSyncPort, transport, {
       url: config.url,
       username: config.username,
@@ -176,6 +193,7 @@ export async function runWebdavSync(options: SyncRunOptions = {}): Promise<SyncR
       remotePath: config.remotePath || DEFAULT_REMOTE_PATH,
       insecure: config.insecure,
       deviceId,
+      timeoutMs,
       overwriteRemote: options.overwriteRemote,
       onProgress: (progress) => {
         syncState.stage = progress.phase
@@ -185,7 +203,11 @@ export async function runWebdavSync(options: SyncRunOptions = {}): Promise<SyncR
     })
 
     resortState()
-    const summary = options.overwriteRemote ? '已用本地数据覆盖云端' : describeReport(result.report)
+    const summary = options.overwriteRemote
+      ? '已用本地数据覆盖云端'
+      : result.uploaded
+        ? describeReport(result.report)
+        : '云端本来就是同一份数据，未重复上传'
     await saveWebdavConfig({ lastSyncAt: new Date().toISOString(), deviceId })
     syncState.stage = 'done'
     syncState.message = result.firstSync ? `首次同步完成 · ${summary}` : `同步完成 · ${summary}`

@@ -6,10 +6,16 @@
  *
  * 覆盖：地址校验 → 快照规范 → 三方合并判定表 → 真实 HTTP 往返（含 401/404/423/412/超时/首次同步/覆盖云端）
  */
-import { WebdavError, checkRemotePath, checkWebdavUrl } from '../src/utils/webdav'
+import {
+  WebdavError,
+  checkRemotePath,
+  checkWebdavUrl,
+  DEFAULT_SYNC_TIMEOUT_MS,
+  normalizeSyncTimeout
+} from '../src/utils/webdav'
 import { createSyncPort } from '../src/utils/sync/port'
 import { planMerge } from '../src/utils/sync/merge'
-import { hashesOf, parseSnapshot, serializeSnapshot, toCanonical } from '../src/utils/sync/snapshot'
+import { hashesOf, parseSnapshot, sameHashes, serializeSnapshot, toCanonical } from '../src/utils/sync/snapshot'
 import { runSync, testWebdav } from '../src/utils/sync/engine'
 import type { SyncBaseline, SyncLocalData, SyncSnapshot, SyncStore, WebdavTransport } from '../src/utils/sync/types'
 
@@ -73,6 +79,36 @@ section('二、快照规范与哈希')
   const dirty = JSON.parse(serializeSnapshot(snap)) as Record<string, any>
   dirty.questions.push({ text: '没有 uid 的行' })
   check('丢弃缺 uid 的行而不是报错', parseSnapshot(dirty).questions.length === snap.questions.length)
+}
+
+section('二之二、超时配置与坏快照分类')
+{
+  check('超时默认 60 秒', normalizeSyncTimeout(undefined) === DEFAULT_SYNC_TIMEOUT_MS && DEFAULT_SYNC_TIMEOUT_MS === 60_000)
+  check('超时接受 120 秒', normalizeSyncTimeout(120_000) === 120_000)
+  check('超时下限 10 秒', normalizeSyncTimeout(1_000) === 10_000 && normalizeSyncTimeout(0) === 60_000)
+  check('超时上限 300 秒', normalizeSyncTimeout(9_999_999) === 300_000)
+  check('超时脏数据回落默认', normalizeSyncTimeout('abc' as unknown as number) === 60_000)
+
+  const errorOf = (input: string): string => {
+    try {
+      parseSnapshot(input)
+      return ''
+    } catch (error) {
+      return (error as Error).message
+    }
+  }
+  check('空文件 → 指出上传中断', /空文件/.test(errorOf('   ')))
+  check('网页 → 指出地址/文件名问题', /网页或目录列表/.test(errorOf('<!doctype html><html></html>')))
+  check('半截 JSON → 指出内容不完整', /内容不完整/.test(errorOf('{"format":"cuoti-sync","students":[{"uid":"a"')))
+  check('乱码 → 指出不是合法 JSON', /不是合法的 JSON/.test(errorOf('PK\u0003\u0004binary')))
+  check('带 BOM 的快照可正常解析', parseSnapshot('\uFEFF' + serializeSnapshot(toCanonical(localData(), 'dev-a'))).students.length === 2)
+
+  const left = hashesOf(toCanonical(localData(), 'dev-a'))
+  const right = hashesOf(toCanonical(localData(), 'dev-b'))
+  check('同数据的哈希判定一致（忽略设备与时间）', sameHashes(left, right))
+  const changed = JSON.parse(JSON.stringify(left)) as typeof left
+  changed.students['s-1'] = 'x'
+  check('任一行变化即判定不一致', !sameHashes(left, changed))
 }
 
 section('三、三方合并判定')
@@ -333,6 +369,13 @@ async function resetRemote(): Promise<void> {
   await fetch(`${BASE}/__reset`, { method: 'POST' })
 }
 
+/** 假服务器记录的 PUT 次数，用来验证「跳过上传」 */
+async function putCount(): Promise<number> {
+  const response = await fetch(`${BASE}/__state`)
+  const data = (await response.json()) as { putHits: number }
+  return data.putHits
+}
+
 async function remoteSnapshot(): Promise<SyncSnapshot | null> {
   const response = await fetch(`${BASE}/dav/ok/cuoti-sync.json`, {
     headers: { Authorization: `Basic ${Buffer.from('teacher:app-pass').toString('base64')}` }
@@ -365,7 +408,9 @@ async function main(): Promise<void> {
   check('远端已生成快照', !!remoteAfterFirst && remoteAfterFirst.students.length === 2)
   check('快照含题目与图片', !!remoteAfterFirst && remoteAfterFirst.questions.length === 1)
   check('快照不含本地 id', !!remoteAfterFirst && !('id' in (remoteAfterFirst.students[0] as Record<string, unknown>)))
+  check('首次同步确实上传了', first.uploaded === true && first.pushedBytes > 0)
 
+  const putsBeforeSecond = await putCount()
   const again = await runSync(port, nodeTransport, {
     url: `${BASE}/dav/ok`,
     username: 'teacher',
@@ -374,6 +419,8 @@ async function main(): Promise<void> {
     deviceId: 'dev-a'
   })
   check('无改动时同步不产生变更', again.report.added.students === 0 && again.report.updated.students === 0)
+  check('云端已一致 → 跳过上传', again.uploaded === false && again.pushedBytes === 0)
+  check('跳过上传后 PUT 次数不变', (await putCount()) === putsBeforeSecond)
 
   // 模拟另一台设备：直接往远端塞一个学员 + 一个题目，本地再同步应被拉下来
   const other = memoryRepo(localData())
@@ -411,13 +458,20 @@ async function main(): Promise<void> {
   const probe = await testWebdav(nodeTransport, { url: `${BASE}/dav/ok`, username: 'teacher', password: 'app-pass' })
   check('测试连接返回 207', probe.status === 207)
 
-  const expectError = async (name: string, run: () => Promise<unknown>, kind: string): Promise<void> => {
+  const expectError = async (
+    name: string,
+    run: () => Promise<unknown>,
+    kind: string,
+    messageRe?: RegExp
+  ): Promise<void> => {
     try {
       await run()
       check(name, false, '未抛出错误')
     } catch (error) {
       const actual = error instanceof WebdavError ? error.kind : 'unknown'
-      check(name, actual === kind, `实际 ${actual}`)
+      const message = error instanceof Error ? error.message : ''
+      const ok = actual === kind && (!messageRe || messageRe.test(message))
+      check(name, ok, `实际 ${actual}：${message}`)
     }
   }
 
@@ -469,6 +523,27 @@ async function main(): Promise<void> {
       testWebdav(nodeTransport, { url: `${BASE}/dav/slow`, username: 'teacher', password: 'app-pass', timeoutMs: 400 }),
     'timeout'
   )
+
+  // 远端文件坏掉的四种成因：都要归到 format，并说清是哪种情况
+  const runAgainst = (area: string, timeoutMs?: number) =>
+    runSync(createSyncPort(memoryRepo(localData()).repo), nodeTransport, {
+      url: `${BASE}/dav/${area}`,
+      username: 'teacher',
+      password: 'app-pass',
+      remotePath: 'cuoti-sync.json',
+      deviceId: 'dev-a',
+      timeoutMs
+    })
+
+  await expectError('路径指到目录（GET 207）→ format', () => runAgainst('dirfile'), 'format', /目录而不是文件/)
+  await expectError('路径指到网页 → format', () => runAgainst('webpage'), 'format', /网页或目录列表/)
+  await expectError('远端是空文件 → format', () => runAgainst('emptyfile'), 'format', /空文件/)
+  await expectError('远端是半截 JSON → format', () => runAgainst('truncated'), 'format', /内容不完整/)
+  await expectError('拉取超时 → timeout 并提示调大超时', () => runAgainst('slowget', 400), 'timeout', /拉取超时/)
+
+  // 带 BOM 的快照（记事本另存）应被视为合法，不报格式错误
+  const bom = await runAgainst('bomfile')
+  check('带 BOM 的快照可以正常同步', bom.uploaded === true && bom.report.added.students === 0)
 
   // 并发写：第一次 PUT 412，引擎自动重拉合并后重试
   const conflictRepo = memoryRepo(localData())

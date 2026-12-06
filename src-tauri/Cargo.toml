@@ -1,6 +1,6 @@
 [package]
 name = "cuoti"
-version = "0.6.4"
+version = "0.7.1"
 description = "知错 · 一对一错题本桌面端"
 edition = "2021"
 rust-version = "1.77.2"
@@ -15,7 +15,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
 rusqlite = { version = "0.32", features = ["bundled"] }
-reqwest = { version = "0.11", default-features = false, features = ["native-tls", "blocking"] }
+# gzip：有些反向代理/CDN 会对 .json 压缩响应，不开启解压就会拿到二进制、报「不是合法 JSON」
+reqwest = { version = "0.11", default-features = false, features = ["native-tls", "blocking", "gzip"] }
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]

@@ -3,6 +3,25 @@ import type { WebdavResponse, WebdavTransport } from './sync/types'
 
 export const DEFAULT_REMOTE_PATH = 'cuoti-sync.json'
 
+/**
+ * 同步请求超时。
+ *
+ * 一次同步要把「含题目图片的完整快照」下载一遍、再上传一遍，几十 MB 很常见；
+ * 30 秒对家用宽带上行太紧，默认放宽到 60 秒，并允许在设置里调到 120 秒。
+ * 下限 10 秒（防止误填成 0 直接失败），上限 300 秒（再长就没意义了，多半是网络不通）。
+ */
+export const DEFAULT_SYNC_TIMEOUT_MS = 60_000
+export const SYNC_TIMEOUT_MIN_MS = 10_000
+export const SYNC_TIMEOUT_MAX_MS = 300_000
+/** 设置页提供的三档，够覆盖「局域网 / 家宽 / 跨境云盘」 */
+export const SYNC_TIMEOUT_OPTIONS = [30_000, 60_000, 120_000] as const
+
+export function normalizeSyncTimeout(value: unknown): number {
+  const raw = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(raw) || raw <= 0) return DEFAULT_SYNC_TIMEOUT_MS
+  return Math.min(SYNC_TIMEOUT_MAX_MS, Math.max(SYNC_TIMEOUT_MIN_MS, Math.round(raw)))
+}
+
 export interface NormalizedTarget {
   baseUrl: string
   fileUrl: string
@@ -149,9 +168,11 @@ function mapStatus(status: number): WebdavError | null {
 
 /** 桌面端走 Rust（不受 CORS 限制）；浏览器开发模式退化为 fetch */
 export function createTransport(options: { insecure?: boolean; timeoutMs?: number } = {}): WebdavTransport {
+  const fallbackTimeout = normalizeSyncTimeout(options.timeoutMs)
   if (isTauri()) {
     return {
       async request(request): Promise<WebdavResponse> {
+        const timeoutMs = normalizeSyncTimeout(request.timeoutMs ?? fallbackTimeout)
         try {
           const reply = await invoke<{
             status: number
@@ -164,7 +185,7 @@ export function createTransport(options: { insecure?: boolean; timeoutMs?: numbe
               url: request.url,
               headers: Object.entries(request.headers ?? {}).map(([name, value]) => [name, value]),
               bodyBase64: request.body ? utf8ToBase64(request.body) : null,
-              timeoutMs: request.timeoutMs ?? options.timeoutMs ?? 30_000,
+              timeoutMs,
               insecure: !!options.insecure
             }
           })
@@ -174,7 +195,9 @@ export function createTransport(options: { insecure?: boolean; timeoutMs?: numbe
         } catch (error) {
           const text = error instanceof Error ? error.message : String(error)
           const [code, message] = text.split('|')
-          if (code === 'timeout') throw new WebdavError('timeout', '连接超时：服务器没有响应，检查地址与网络')
+          if (code === 'timeout') {
+            throw new WebdavError('timeout', `连接超时（${Math.round(timeoutMs / 1000)} 秒）：服务器没有响应`)
+          }
           if (code === 'connect') throw new WebdavError('network', message || '无法连接到服务器：检查地址、端口与网络')
           if (code === 'redirect') throw new WebdavError('network', '服务器重定向次数过多，请直接填写最终地址')
           if (message) throw new WebdavError('network', message)
@@ -186,8 +209,9 @@ export function createTransport(options: { insecure?: boolean; timeoutMs?: numbe
 
   return {
     async request(request) {
+      const timeoutMs = normalizeSyncTimeout(request.timeoutMs ?? fallbackTimeout)
       const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), request.timeoutMs ?? options.timeoutMs ?? 30_000)
+      const timer = setTimeout(() => controller.abort(), timeoutMs)
       try {
         const response = await fetch(request.url, {
           method: request.method,
@@ -204,7 +228,9 @@ export function createTransport(options: { insecure?: boolean; timeoutMs?: numbe
         return { status: response.status, headers, body: await response.text() }
       } catch (error) {
         const err = error as Error
-        if (err.name === 'AbortError') throw new WebdavError('timeout', '连接超时：服务器没有响应')
+        if (err.name === 'AbortError') {
+          throw new WebdavError('timeout', `连接超时（${Math.round(timeoutMs / 1000)} 秒）：服务器没有响应`)
+        }
         throw new WebdavError('cors', '浏览器模式无法直连 WebDAV（跨域限制），请使用桌面版同步')
       } finally {
         clearTimeout(timer)
@@ -231,13 +257,13 @@ export function describeWebdavError(error: unknown): { title: string; hint: stri
       conflict: '可能是另一台设备刚同步过，稍等片刻再点一次同步即可',
       locked: '文件被其他程序占用，稍后重试',
       space: '清理网盘空间，或换一个容量更充足的目录',
-      timeout: '检查网络、地址与端口；自建 NAS 在外网需要端口映射或内网穿透',
+      timeout: '先在浏览器或 curl 里打开同一地址确认能通；题库较大时把设置里的「请求超时」调到 120 秒，或换稳定网络（有线/近路由）重试',
       network: '确认地址能在外网访问；若服务器用自签名证书，可勾选「忽略证书校验」',
       tls: '证书不被信任，可在高级选项里勾选「忽略证书校验」后重试',
       cors: '浏览器预览版受跨域限制，安装桌面版即可正常同步',
       server: '服务器端异常，稍后重试；若持续失败请查看网盘服务状态',
       unsupported: '确认服务端已开启 WebDAV（群晖：套件中心安装 WebDAV Server）',
-      format: '远端文件可能被其他程序改写过，确认后可用「覆盖云端」重建'
+      format: '按提示先确认「快照文件名」与地址（可能指到了目录或网页）；若文件确实被改写/上传中断，确认本地数据完整后点「用本地覆盖云端」重建，想先留底可把远端文件改名备份再同步'
     }
     return { title: error.message, hint: map[error.kind] }
   }
