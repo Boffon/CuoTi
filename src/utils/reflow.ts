@@ -1,10 +1,12 @@
 import type { ContentDoc, ContentNode } from '../types'
-import { isOptionLine, stripSpaces, trimLineEdges, trimNumberSpaces } from './text'
+import { canonicalOptionText, isOptionStart, matchOptionMarker, optionMarkerPositions } from './option'
+import { isOptionLine, stripSpaces, trimMathSpaces, trimNumberSpaces } from './text'
 
 const WORD_JOINER = '\u2060'
 const TERMINAL = /[。！？；：]$/
+/** 非选项的结构性行：编号、注解、答案等；选项判定交给 option.ts */
 const STRUCTURAL =
-  /^(?:[(（]?[A-Da-d][)）.、]|[(（]\d+[)）]|\d+[.、]|[①-⑩]|第\s*\d+|注[：:]|解析[：:]|答案[：:]|解[：:])/
+  /^(?:[(（]\d+[)）]|\d+[.、]|[①-⑩]|第\s*\d+|注[：:]|解析[：:]|答案[：:]|解[：:])/
 
 /** 中文与中文标点：只有这类字符旁边才允许去掉公式两侧的空白 */
 const WIDE_CHAR = /[\u3000-\u303f\u3400-\u9fff\uff00-\uffef]/
@@ -44,6 +46,8 @@ function canMerge(prev: ContentNode, next: ContentNode): boolean {
 
   const nextPlain = plainOf(next).trimStart()
   if (!nextPlain) return false
+  // 选项一律另起一段：不论前缀写成（A）、A. 还是 A ），都不与上一行合并
+  if (isOptionStart(nextPlain)) return false
   if (STRUCTURAL.test(nextPlain)) return false
 
   return true
@@ -120,8 +124,24 @@ export function normalizeMathSpacing(doc: ContentDoc): { doc: ContentDoc; change
 
   const content = (doc.content ?? []).map((node) => {
     if (node.type !== 'paragraph' || !node.content?.length) return node
-    // 选项行整体跳过间距收紧：选项文本里的空格要原样保留
-    if (isOptionLine(plainOf(node).trimStart())) return node
+    // 选项行：只收紧「中文 ⇄ 公式」之间的空白，选项正文里的空格一律保留。
+    // （以前的实现整段跳过，选项里的公式两侧会留下版面空白；整段去空格又会把选项粘死。）
+    if (isOptionLine(plainOf(node).trimStart())) {
+      let localChanged = false
+      const kept: ContentNode[] = []
+      for (const child of node.content) {
+        if (child.type !== 'text') {
+          kept.push(child)
+          continue
+        }
+        const text = trimMathSpaces(child.text ?? '')
+        if (text !== (child.text ?? '')) localChanged = true
+        if (text) kept.push({ ...child, text })
+        else localChanged = true
+      }
+      if (localChanged) changed = true
+      return localChanged ? { ...node, content: kept } : node
+    }
 
     const prepared: ContentNode[] = []
     for (const child of node.content) {
@@ -207,31 +227,80 @@ export function normalizeMathSpacing(doc: ContentDoc): { doc: ContentDoc; change
   return changed ? { doc: { ...doc, content: filtered }, changed: true } : { doc, changed: false }
 }
 
-/**
- * 选项标记：`（A）`、`(A)`、`A.`、`A、`、`A)`。
- * 只在行首或空白/中文标点之后才算标记，避免把 `f(A)` 里的 A 当选项。
- */
-const OPTION_MARK = /[（(]\s*[A-Da-d]\s*[)）]|[A-Da-d]\s*[.、．)）]/g
+/** 公式节点在「扁平字符串」里的占位符，保证字符索引与节点索引一一对应 */
+const MATH_SLOT = '\u0000'
 
-function optionMarkerIndexes(text: string): number[] {
-  const indexes: number[] = []
-  OPTION_MARK.lastIndex = 0
-  let match: RegExpExecArray | null
-  while ((match = OPTION_MARK.exec(text))) {
-    const before = match.index === 0 ? '' : text[match.index - 1]
-    // 行首、空白、中文标点或汉字之后都算选项起点（`正确的是（A）`）；
-    // 西文字母之后不算，避免把 `f(A)` 当成选项。
-    if (match.index === 0 || /[\s\u3000，。；：、,;:（）]/.test(before) || /[\u3400-\u4dbf\u4e00-\u9fff]/.test(before)) {
-      indexes.push(match.index)
-    }
-  }
-  return indexes
+interface Atom {
+  /** 普通字符；公式节点为 null */
+  char: string | null
+  node?: ContentNode
 }
 
 /**
- * 同一段落里挤了多个选项（`（A）1    （B）2`）时拆成独立段落，
- * 每个选项独占一行，选项内部的空格原样保留。
- * 只处理纯文本段落；含公式/图片的段落不动，避免丢节点。
+ * 把段落摊平成「字符 + 公式节点」的序列。
+ * 含图形/表格等原子块时返回 null（不参与拆分，避免丢节点）。
+ */
+function flattenParagraph(node: ContentNode): { plain: string; atoms: Atom[] } | null {
+  const atoms: Atom[] = []
+  let plain = ''
+  for (const child of node.content ?? []) {
+    if (child.type === 'text') {
+      for (const ch of child.text ?? '') {
+        atoms.push({ char: ch })
+        plain += ch
+      }
+      continue
+    }
+    if (child.type === 'mathInline') {
+      atoms.push({ char: null, node: child })
+      plain += MATH_SLOT
+      continue
+    }
+    return null
+  }
+  return { plain, atoms }
+}
+
+/** 按字符区间重建节点：连续字符合成文本节点，公式原样放回 */
+function sliceAtoms(atoms: Atom[], start: number, end: number): ContentNode[] {
+  const nodes: ContentNode[] = []
+  let buffer = ''
+  const flush = () => {
+    if (!buffer) return
+    nodes.push({ type: 'text', text: buffer })
+    buffer = ''
+  }
+  for (let i = start; i < end; i += 1) {
+    const atom = atoms[i]
+    if (atom.char !== null) buffer += atom.char
+    else {
+      flush()
+      if (atom.node) nodes.push(atom.node)
+    }
+  }
+  flush()
+  return trimNodeEdges(nodes)
+}
+
+/** 只清首尾空白，保留中间的空格（选项内容靠空格区分） */
+function trimNodeEdges(nodes: ContentNode[]): ContentNode[] {
+  if (!nodes.length) return nodes
+  const out = [...nodes]
+  const first = out[0]
+  if (first.type === 'text') out[0] = { ...first, text: (first.text ?? '').replace(/^[ \t\u00a0\u3000]+/, '') }
+  const last = out[out.length - 1]
+  if (last.type === 'text') {
+    out[out.length - 1] = { ...last, text: (last.text ?? '').replace(/[ \t\u00a0\u3000]+$/, '') }
+  }
+  return out.filter((child) => !(child.type === 'text' && !child.text))
+}
+
+/**
+ * 同一段落里挤了多个选项（`（A）1    （B）2`、`1（B）2（C）3`、`（A）$x=1$（B）$x=2$`）时，
+ * 拆成独立段落：题干留第一段、每个选项独占一段，选项内部的空格原样保留。
+ *
+ * 支持含行内公式的段落（数学选择题几乎都是这种），按字符索引切片、公式节点跟着所在片段走，
+ * 不会丢公式。含图片/表格的段落仍然跳过。
  */
 export function splitOptionParagraphs(doc: ContentDoc): { doc: ContentDoc; changed: boolean } {
   let changed = false
@@ -242,36 +311,73 @@ export function splitOptionParagraphs(doc: ContentDoc): { doc: ContentDoc; chang
       out.push(node)
       continue
     }
-    if (!node.content.every((child) => child.type === 'text')) {
+    const flat = flattenParagraph(node)
+    if (!flat) {
       out.push(node)
       continue
     }
-    const text = node.content.map((child) => child.text ?? '').join('')
-    const marks = optionMarkerIndexes(text)
-    if (marks.length < 2) {
+    const marks = optionMarkerPositions(flat.plain)
+    // 至少两个不同字母才算「一行挤了多个选项」，避免把正文里的个别标号当选项
+    const letters = new Set(marks.map((mark) => mark.letter))
+    if (marks.length < 2 || letters.size < 2) {
+      out.push(node)
+      continue
+    }
+    // 题干里引用选项（「由（A）可知（B）也成立」）也会命中两个标记：
+    // 只有当行首就是选项（前面没有正文），或标记达到 3 个以上（题干+选项挤一行），
+    // 或题干以作答空括号结尾（「正确的是（  ）A…B…」）时，才拆。
+    const headText = flat.plain.slice(0, marks[0].index)
+    const startsWithOption = !headText.trim()
+    const headEndsWithBlank = /[（(][ \t\u00a0\u3000]*[)）][ \t\u00a0\u3000]*$/.test(headText)
+    if (!startsWithOption && marks.length < 3 && !headEndsWithBlank) {
       out.push(node)
       continue
     }
 
     changed = true
-    const head = text.slice(0, marks[0]).replace(/[\s\u3000]+$/, '')
-    if (head.trim()) {
-      out.push({ ...node, content: [{ type: 'text', text: head }] })
-    }
+    const head = sliceAtoms(flat.atoms, 0, marks[0].index)
+    if (head.length) out.push({ ...node, content: head })
+
     for (let i = 0; i < marks.length; i += 1) {
-      const start = marks[i]
-      const end = i + 1 < marks.length ? marks[i + 1] : text.length
-      const segment = trimLineEdges(text.slice(start, end))
-      if (!segment) continue
+      const start = marks[i].index
+      const end = i + 1 < marks.length ? marks[i + 1].index : flat.plain.length
+      const piece = sliceAtoms(flat.atoms, start, end)
+      if (!piece.length) continue
       out.push({
         ...node,
-        attrs: { ...(node.attrs ?? {}), gapBefore: 0 },
-        content: [{ type: 'text', text: segment }]
+        // 选项统一左对齐、段前不留空行，四行左边缘才会齐
+        attrs: { ...(node.attrs ?? {}), align: 'left', gapBefore: 0 },
+        content: piece
       })
     }
   }
 
   return changed ? { doc: { ...doc, content: out }, changed: true } : { doc, changed: false }
+}
+
+/**
+ * 选项前缀统一成 `（A）`：`A.`、`A、`、`A）`、`（ A ）` 全部归一到等宽全角括号。
+ *
+ * 这一步决定「选项是否对齐」——原始前缀宽窄不一，左边缘会参差；
+ * 统一后四个选项的字母框宽度一致，再接正文。标记后的多余空格也一并清掉。
+ */
+export function normalizeOptionPrefixes(doc: ContentDoc): { doc: ContentDoc; changed: boolean } {
+  let changed = false
+  const content = (doc.content ?? []).map((node) => {
+    if (node.type !== 'paragraph' || !node.content?.length) return node
+    // 前缀可能被拆在几个纯空白/文本节点里（`"  "` + `"A. 甲"`），先合并再判断
+    const firstText = node.content.findIndex((child) => child.type === 'text' && (child.text ?? '').trim())
+    if (firstText < 0) return node
+    const head = node.content.slice(0, firstText + 1)
+    if (head.some((child) => child.type !== 'text')) return node
+    const joined = head.map((child) => child.text ?? '').join('')
+    if (!matchOptionMarker(joined.replace(/^[ \t\u00a0\u3000]+/, ''))) return node
+    const text = canonicalOptionText(joined)
+    if (text === joined && head.length === 1) return node
+    changed = true
+    return { ...node, content: [{ type: 'text', text }, ...node.content.slice(firstText + 1)] }
+  })
+  return changed ? { doc: { ...doc, content }, changed: true } : { doc, changed: false }
 }
 
 /**
@@ -284,12 +390,16 @@ export function stripDocSpaces(doc: ContentDoc): { doc: ContentDoc; changed: boo
   const content = (doc.content ?? []).map((node) => {
     if (node.type !== 'paragraph' || !node.content?.length) return node
 
-    // 选项行靠空格区分选项，整段跳过去空格，只清首尾
+    // 选项行靠空格区分选项，整段跳过去空格，只清整段首尾
+    // （不能逐个文本节点清边，否则公式/分段前后的空格会被吃掉）
     if (isOptionLine(plainOf(node).trimStart())) {
-      const kept = node.content
-        .map((child) => (child.type === 'text' ? { ...child, text: trimLineEdges(child.text ?? '') } : child))
-        .filter((child) => !(child.type === 'text' && !child.text))
-      if (kept.length !== node.content.length) changed = true
+      const before = node.content
+        .map((child) => (child.type === 'text' ? child.text ?? '' : '\u0001'))
+        .join('\u0002')
+      const kept = trimNodeEdges(node.content)
+      const after = kept.map((child) => (child.type === 'text' ? child.text ?? '' : '\u0001')).join('\u0002')
+      if (before !== after) changed = true
+      if (!kept.length) return null
       return { ...node, content: kept }
     }
 
@@ -324,20 +434,24 @@ export function stripDocSpaces(doc: ContentDoc): { doc: ContentDoc; changed: boo
 }
 
 /**
- * 识别结果落库前的统一整理：收紧公式间距 → 删除全部空格 → 合并断行 → 再删一次。
+ * 识别结果落库前的统一整理：
+ *   拆选项（题干/每个选项各一段）→ 前缀归一成（A）→ 收紧公式间距 →
+ *   删正文空格（选项行豁免）→ 合并断行 → 再删一次。
  *
- * 最后一轮删除是必要的：合并续行时会按语种插入分隔符（西文间空格、汉字间零宽符），
- * 而「识别内容不留空格」是硬要求，所以合并完再清一遍。
+ * 顺序有讲究：
+ * - 拆分必须早于去空格，否则「1（B）2」这类粘连失去分界；
+ * - 前缀归一必须早于去空格，否则 `A ）` 认不出是选项，空格会被删掉；
+ * - 合并续行时要按「下一行是选项」拦住，避免把选项并回题干。
  */
 export function normalizeRecognizedDoc(doc: ContentDoc): { doc: ContentDoc; changed: boolean } {
-  // 先拆选项：拆分依赖原始空格，晚于间距收紧会把选项内的空格吃掉
   const options = splitOptionParagraphs(doc)
-  const spacing = normalizeMathSpacing(options.doc)
+  const prefixes = normalizeOptionPrefixes(options.doc)
+  const spacing = normalizeMathSpacing(prefixes.doc)
   const stripped = stripDocSpaces(spacing.doc)
   const merged = mergeContinuationLines(stripped.doc)
   const final = stripDocSpaces(merged.doc)
   return {
     doc: final.doc,
-    changed: options.changed || spacing.changed || stripped.changed || merged.changed || final.changed
+    changed: options.changed || prefixes.changed || spacing.changed || stripped.changed || merged.changed || final.changed
   }
 }

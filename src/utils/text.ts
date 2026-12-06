@@ -1,3 +1,5 @@
+import { isOptionStart } from './option'
+
 /** 中文与中文标点的范围（含全角标点、全角空格） */
 const WIDE_CHAR = '\\u3000-\\u303f\\u3400-\\u9fff\\uff00-\\uffef'
 /** 公式定界符前后允许出现的横向空白（不含换行，避免把两行粘成一行） */
@@ -61,18 +63,32 @@ export function normalizeTextSpacing(text: string): string {
  * 用于「识别生成的内容一律不留空格」：只删空格本身，不动标点、换行、制表符
  * 与字符顺序，也不做任何语序调整。
  *
- * 两个例外：
+ * 三个例外：
  * - LaTeX 控制空格 `\ `（反斜杠后紧跟空格）保留，否则公式语法会被破坏；
+ * - 全角括号内的整段空白（`（  ）` 作答空位）保留一个全角空格，避免空位消失；
  * - 此前合并断行时插入的零宽连接符 U+2060 一并清掉（它本身就是排版辅助字符）。
  */
 export function stripSpaces(text: string): string {
   if (!text) return ''
+  const chars = [...text]
   let out = ''
-  for (const ch of text) {
+  for (let i = 0; i < chars.length; i += 1) {
+    const ch = chars[i]
     if (ch === ' ' || ch === '\u3000' || ch === '\u00a0') {
       if (out.endsWith('\\')) {
         out += ch
         continue
+      }
+      // 括号里的整段空白是选择题的作答空位（`（  ）`），留一个全角空格，
+      // 否则会变成「（）」——空位消失，题干读起来像漏字。
+      if (out.endsWith('（')) {
+        let j = i
+        while (j < chars.length && (chars[j] === ' ' || chars[j] === '\u3000' || chars[j] === '\u00a0')) j += 1
+        if (chars[j] === '）') {
+          out += '\u3000'
+          i = j - 1
+          continue
+        }
       }
       continue
     }
@@ -82,12 +98,9 @@ export function stripSpaces(text: string): string {
   return out
 }
 
-/** 选项行：以（A）/A. /A、/A) 开头（允许前导空白） */
-const OPTION_PREFIX = /^[ \t\u3000]*[（(]?[A-Da-d][)）.、．]/
-
-/** 判断一行是否选择题选项（用于「去空格」时豁免选项文本） */
+/** 选项行判定统一走 option.ts：括号内空格、A、A）等形态都认 */
 export function isOptionLine(text: string): boolean {
-  return OPTION_PREFIX.test(text)
+  return isOptionStart(text)
 }
 
 /** 去掉一行首尾的横向空白（选项行内部空格保留） */

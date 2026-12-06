@@ -998,14 +998,14 @@ function openPaper() {
     return
   }
   if (hasDraftContent.value) {
-    // 打开文档时顺手整理：旧数据里的公式间距、被版面拆开的续行都在这里一次性修正，
-    // 保存后生效，不用逐段按 delete。
+    // 打开文档时顺手整理：公式间距、被版面拆开的续行、挤在一行的选择题选项，
+    // 都在这里一次性修正，保存后生效，不用逐段按 delete。
     const normalized = normalizeRecognizedDoc(draft.value.content!)
     if (normalized.changed) {
       draft.value.content = normalized.doc
       draft.value.text = docToPlainText(normalized.doc)
       dirty.value = true
-      toast('已整理公式间距与断行，保存后生效', 'success', 2600)
+      toast('已整理公式间距、断行与选项拆行，保存后生效', 'success', 2600)
     }
   }
   paperOpen.value = true

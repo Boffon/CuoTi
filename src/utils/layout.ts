@@ -42,7 +42,10 @@ const USER_PROMPT = [
   '这是一道从试卷中裁剪出的题目。请严格按视觉行转录，输出：',
   '{"blocks":[',
   '  {"type":"line","runs":[{"type":"text","text":"10. 已知 "},{"type":"math","latex":"f(x)=x^2"}],"align":"left","indent":0,"size":"normal","gapBefore":0},',
-  '  {"type":"line","runs":[{"type":"text","text":"（A）1    （B）2"}],"align":"left","indent":0,"size":"normal","gapBefore":0},',
+  '  {"type":"line","runs":[{"type":"text","text":"（A）1"}],"align":"left","indent":0,"size":"normal","gapBefore":0},',
+  '  {"type":"line","runs":[{"type":"text","text":"（B）2"}],"align":"left","indent":0,"size":"normal","gapBefore":0},',
+  '  {"type":"line","runs":[{"type":"text","text":"（C）3"}],"align":"left","indent":0,"size":"normal","gapBefore":0},',
+  '  {"type":"line","runs":[{"type":"text","text":"（D）4"}],"align":"left","indent":0,"size":"normal","gapBefore":0},',
   '  {"type":"math","latex":"d=\\sqrt{1-S}","align":"center","gapBefore":1},',
   '  {"type":"image","bbox":[0.2,0.5,0.45,0.3],"width":0.45,"align":"center","gapBefore":1}',
   ']}',
@@ -54,7 +57,7 @@ const USER_PROMPT = [
   '5. LaTeX 不要带 $、\\( \\)、\\[ \\] 定界符；化学方程式用 \\ce{}。',
   '6. 保留原文标点、题号和选项顺序；看不清的字符写成 □，不要猜测。',
   '7. 除选择题选项行外，全文不要输出空格字符：汉字、数字、字母、公式、标点之间一律不加空格（写成「第3题」「共12人」「2kg」）。',
-  '8. 选择题的每个选项单独一个 line（（A）甲、（B）乙…），不要把多个选项用空格挤在同一行；选项文字本身的空格保留，但不要用空格做版面对齐。'
+  '8. 选择题的每个选项必须单独一个 line，且以「（A）」「（B）」「（C）」「（D）」开头；即使原卷把选项排成两列或挤在一行，也按 A/B/C/D 逐行输出，绝不要把两个以上选项放在同一行。选项文字本身的空格要保留（英文单词之间、数字与单位之间），但不要用连续空格做版面对齐。'
 ].join('\n')
 
 /** 调用视觉模型识别一道题，并转换成带版式信息的结构化内容 */
