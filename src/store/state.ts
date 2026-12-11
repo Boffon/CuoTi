@@ -2,7 +2,7 @@ import { reactive } from 'vue'
 import { DEFAULT_LESSON_INTERVAL_DAYS, DEFAULT_REVIEW_LESSON_STEPS, type AppSettings, type Attempt, type KnowledgePoint, type LayoutCols, type Paper, type PracticeSession, type Question, type Region, type Student } from '../types'
 import { DEFAULT_SYNC_TIMEOUT_MS } from '../utils/webdav'
 
-export type ViewKey = 'students' | 'import' | 'cut' | 'bank' | 'practice' | 'stats' | 'export' | 'settings'
+export type ViewKey = 'students' | 'import' | 'cut' | 'bank' | 'export' | 'stats' | 'settings'
 
 /** 标记「添加答案」模式是否进行中；仅用于刷新后提示，不保存区域数据 */
 export const PENDING_ANSWER_FLAG = 'cuoti.pending-answer'
@@ -41,8 +41,10 @@ export interface UiState {
   /** 切割页暂存的答案区域，用于跳转题库选择目标题目 */
   pendingAnswers: PendingAnswer[]
   activePendingAnswerId: number | null
-  /** 正在进行的练习会话 */
+  /** 正在查看/登记的重做单 id */
   practiceSessionId: number | null
+  /** 导出页子标签：export 导出卷 / checkin 重做单登记 */
+  exportTab: 'export' | 'checkin'
 }
 
 export const defaultSettings: AppSettings = {
@@ -96,7 +98,8 @@ export const ui = reactive<UiState>({
   cutPageByPaper: {},
   pendingAnswers: [],
   activePendingAnswerId: null,
-  practiceSessionId: null
+  practiceSessionId: null,
+  exportTab: 'export'
 })
 
 let pendingAnswerSeq = 0

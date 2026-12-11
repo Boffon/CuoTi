@@ -47,12 +47,22 @@ export const PROVIDER_PRESETS: Record<
 /** 通用对话请求，content 支持纯文本或 OpenAI 多模态数组（文字 + 图片） */
 export async function chat(config: AiSettings, messages: ChatMessage[], options: ChatOptions = {}): Promise<string> {
   if (!config.apiKey) throw new Error('尚未配置 API 密钥，请先在「设置」中填写 AI 接口信息')
+  if (!config.baseUrl.trim()) throw new Error('尚未填写接口地址（Base URL），请在「设置 → AI 辅助接口」补充')
   const baseUrl = config.baseUrl.replace(/\/+$/, '')
   const timeoutMs = options.timeoutMs ?? config.timeoutMs ?? 45000
   const maxTokens = options.maxTokens ?? config.maxTokens ?? 1024
   const usesVision = messages.some(
     (message) => Array.isArray(message.content) && message.content.some((part) => part.type === 'image_url')
   )
+  // 模型名可能是空串（只配了视觉模型/只配了对话模型）：本地先拦，别把空 model 发给服务商换回一句 400
+  const modelName = (options.model || (usesVision && config.visionModel ? config.visionModel : config.model) || '').trim()
+  if (!modelName) {
+    throw new Error(
+      usesVision
+        ? '没有可用的识图模型：请在「设置 → AI 辅助接口」填写「视觉模型」，或填一个本身支持图片的对话模型'
+        : '没有填写对话模型：请在「设置 → AI 辅助接口」填写「模型」。只填视觉模型也能识别题目，但知识点推荐、题目理解、学情报告必须有这里的文本模型'
+    )
+  }
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
@@ -64,7 +74,7 @@ export async function chat(config: AiSettings, messages: ChatMessage[], options:
         ...(config.extraHeaders ?? {})
       },
       body: JSON.stringify({
-        model: options.model || (usesVision && config.visionModel ? config.visionModel : config.model),
+        model: modelName,
         messages,
         temperature: options.temperature ?? config.temperature,
         max_tokens: maxTokens,
@@ -76,6 +86,16 @@ export async function chat(config: AiSettings, messages: ChatMessage[], options:
       const detail = await response.text().catch(() => '')
       if (response.status === 401) throw new Error('API 密钥无效（401），请检查密钥是否正确')
       if (response.status === 429) throw new Error('调用频率或额度受限（429），请稍后再试')
+      // 模型 ID 写错/不存在时，别被下面「不支持图片输入」的分支误判成视觉能力问题
+      const modelTrouble =
+        (response.status === 400 || response.status === 404 || response.status === 422) &&
+        /model/i.test(detail) &&
+        /(not\s*(?:exist|found|supported)|does\s+not\s+exist|invalid|unknown|no\s+such)/i.test(detail)
+      if (modelTrouble) {
+        throw new Error(
+          `模型不可用（${response.status}）：请检查模型 ID 是否写全，例如硅基流动要填 deepseek-ai/DeepSeek-OCR 这类完整名称。${detail.slice(0, 120)}`
+        )
+      }
       if (usesVision && (response.status === 400 || response.status === 415 || response.status === 422)) {
         throw new Error(
           `当前模型可能不支持图片输入（${response.status}），请在「设置」中填写支持识图的视觉模型。${detail.slice(0, 120)}`

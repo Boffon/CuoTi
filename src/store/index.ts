@@ -126,6 +126,7 @@ export async function reloadStore(): Promise<void> {
   ui.pendingAnswers = []
   ui.activePendingAnswerId = null
   ui.practiceSessionId = null
+  ui.exportTab = 'export'
   sessionStorage.removeItem('cuoti.pending-answer')
   await disposeAllSources()
   await initStore()

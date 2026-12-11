@@ -3,18 +3,26 @@ import { addDays, dateKey, daysBetween, todayKey } from './practice'
 
 export interface Overview {
   total: number
+  /** 待攻克（未掌握 + 半懂） */
+  pending: number
+  /** 兼容保留字段，数值与 pending 一致 */
   due: number
   mastered: number
   half: number
   unmastered: number
+  /** 反复错题（累计做错 >= 2 次） */
+  repeated: number
   /** 近 7 天新增错题 */
   newThisWeek: number
-  /** 近 7 天做过且做对的题数（去重） */
+  /** 近 7 天转为已掌握的题数（去重） */
   fixedThisWeek: number
   paperCount: number
+  /** 导出重做单总数 */
+  exportCount: number
+  /** 已完成登记的重做单数 */
   sessionCount: number
   attemptTotal: number
-  /** 整体正确率 0~1；无作答记录时为 0 */
+  /** 整体登记掌握率 0~1（兼容字段） */
   accuracy: number
   /** 平均每题做错次数 */
   avgWrong: number
@@ -32,26 +40,37 @@ export function overview(
   attempts: Attempt[],
   papers: Paper[],
   sessions: PracticeSession[],
-  /** 到期截止日，实际传「下次上课日」 */
-  deadline = todayKey()
+  today = todayKey()
 ): Overview {
   const total = questions.length
-  const due = questions.filter((q) => q.review && q.review.next_at <= deadline).length
   const mastered = questions.filter((q) => q.mastery === 2).length
   const half = questions.filter((q) => q.mastery === 1).length
-  const newThisWeek = questions.filter((q) => withinDays(q.created_at, 7, deadline)).length
-  const fixed = new Set(attempts.filter((a) => a.result === 'right' && withinDays(a.created_at, 7, deadline)).map((a) => a.question_id))
+  const unmastered = total - mastered - half
+  const pending = unmastered + half
+  const repeated = questions.filter((q) => (q.wrong_count || 0) >= 2).length
+  const newThisWeek = questions.filter((q) => withinDays(q.created_at, 7, today)).length
+  const fixedIds = new Set<number>()
+  for (const q of questions) {
+    if (q.mastery === 2 && withinDays(q.mastered_at, 7, today)) fixedIds.add(q.id)
+  }
+  for (const a of attempts) {
+    if (a.result === 'right' && withinDays(a.created_at, 7, today)) fixedIds.add(a.question_id)
+  }
   const right = attempts.filter((a) => a.result === 'right').length
+  const exportSessions = sessions.filter((s) => s.mode === 'export')
   return {
     total,
-    due,
+    pending,
+    due: pending,
     mastered,
     half,
-    unmastered: total - mastered - half,
+    unmastered,
+    repeated,
     newThisWeek,
-    fixedThisWeek: fixed.size,
+    fixedThisWeek: fixedIds.size,
     paperCount: papers.length,
-    sessionCount: sessions.filter((s) => s.status === 'done').length,
+    exportCount: exportSessions.length,
+    sessionCount: exportSessions.filter((s) => s.status === 'done').length,
     attemptTotal: attempts.length,
     accuracy: attempts.length ? right / attempts.length : 0,
     avgWrong: total ? questions.reduce((sum, q) => sum + (q.wrong_count || 0), 0) / total : 0
@@ -61,14 +80,17 @@ export function overview(
 export interface KnowledgeRow {
   name: string
   count: number
+  pending: number
   mastered: number
+  /** 掌握率 0~1 */
+  masteryRate: number
   /** 该知识点下题目的累计做错次数 */
   wrongCount: number
-  /** 该知识点相关作答的正确率 */
+  /** 兼容保留：该知识点相关登记的掌握比例 */
   accuracy: number
 }
 
-/** 知识点维度：错题多 + 正确率低 = 重点攻坚 */
+/** 知识点维度：按错题数与待攻克情况聚合 */
 export function byKnowledge(questions: Question[], attempts: Attempt[]): KnowledgeRow[] {
   const attemptByQuestion = new Map<number, { total: number; right: number }>()
   for (const attempt of attempts) {
@@ -85,9 +107,20 @@ export function byKnowledge(questions: Question[], attempts: Attempt[]): Knowled
     for (const tag of tags) {
       const row =
         rows.get(tag) ??
-        { name: tag, count: 0, mastered: 0, wrongCount: 0, accuracy: 0, attemptTotal: 0, attemptRight: 0 }
+        {
+          name: tag,
+          count: 0,
+          pending: 0,
+          mastered: 0,
+          masteryRate: 0,
+          wrongCount: 0,
+          accuracy: 0,
+          attemptTotal: 0,
+          attemptRight: 0
+        }
       row.count += 1
       if (question.mastery === 2) row.mastered += 1
+      else row.pending += 1
       row.wrongCount += question.wrong_count || 0
       if (stats) {
         row.attemptTotal += stats.total
@@ -101,11 +134,13 @@ export function byKnowledge(questions: Question[], attempts: Attempt[]): Knowled
     .map((row) => ({
       name: row.name,
       count: row.count,
+      pending: row.pending,
       mastered: row.mastered,
+      masteryRate: row.count ? row.mastered / row.count : 0,
       wrongCount: row.wrongCount,
       accuracy: row.attemptTotal ? row.attemptRight / row.attemptTotal : 0
     }))
-    .sort((a, b) => b.count - a.count || b.wrongCount - a.wrongCount)
+    .sort((a, b) => b.pending - a.pending || b.count - a.count || b.wrongCount - a.wrongCount)
 }
 
 export interface TagRow {
@@ -129,38 +164,51 @@ export interface Bucket {
   label: string
   /** 该区间新增错题 */
   added: number
-  /** 该区间作答次数 */
+  /** 该区间攻克（转为已掌握）的题数 */
+  mastered: number
+  /** 兼容保留字段：该区间登记记录数 */
   attempts: number
-  /** 该区间正确率 0~1 */
+  /** 兼容保留字段 */
   accuracy: number
 }
 
-/** 近 weeks 周趋势（按自然周切，最右为本周） */
+/** 近 weeks 周趋势（按 7 天切片，最右为近 7 天）：新增错题 vs 攻克掌握 */
 export function weeklyTrend(questions: Question[], attempts: Attempt[], weeks = 8, today = todayKey()): Bucket[] {
   const buckets: Bucket[] = []
+  const masteredSets: Set<number>[] = []
   for (let i = weeks - 1; i >= 0; i -= 1) {
     const end = addDays(today, -7 * i)
     const start = addDays(end, -6)
-    buckets.push({ label: `${start.slice(5)}`, added: 0, attempts: 0, accuracy: 0 })
+    buckets.push({ label: `${start.slice(5)}`, added: 0, mastered: 0, attempts: 0, accuracy: 0 })
+    masteredSets.push(new Set())
   }
-  const indexOf = (date: string) => {
+  const indexOf = (date: string | undefined) => {
+    if (!date) return -1
     const diff = daysBetween(date.slice(0, 10), today)
     if (diff < 0) return -1
     const index = weeks - 1 - Math.floor(diff / 7)
     return index >= 0 && index < weeks ? index : -1
   }
-  let rightCount = new Array(weeks).fill(0)
+  const rightCount = new Array(weeks).fill(0)
   for (const question of questions) {
-    const index = indexOf(question.created_at)
-    if (index >= 0) buckets[index].added += 1
+    const addedIdx = indexOf(question.created_at)
+    if (addedIdx >= 0) buckets[addedIdx].added += 1
+    if (question.mastery === 2 && question.mastered_at) {
+      const mIdx = indexOf(question.mastered_at)
+      if (mIdx >= 0) masteredSets[mIdx].add(question.id)
+    }
   }
   for (const attempt of attempts) {
     const index = indexOf(attempt.created_at)
     if (index < 0) continue
     buckets[index].attempts += 1
-    if (attempt.result === 'right') rightCount[index] += 1
+    if (attempt.result === 'right') {
+      rightCount[index] += 1
+      masteredSets[index].add(attempt.question_id)
+    }
   }
   buckets.forEach((bucket, index) => {
+    bucket.mastered = masteredSets[index].size
     bucket.accuracy = bucket.attempts ? rightCount[index] / bucket.attempts : 0
   })
   return buckets
@@ -170,28 +218,45 @@ export interface StudentRow {
   studentId: number | null
   name: string
   total: number
+  pending: number
+  unmastered: number
+  half: number
+  /** 兼容保留字段 */
   due: number
   mastered: number
   accuracy: number
 }
 
-export function byStudent(
-  questions: Question[],
-  attempts: Attempt[],
-  /** 每个学员各自的下次上课日（周课节奏下不能共用一个截止日） */
-  deadlineOf: (studentId: number | null) => string = () => todayKey()
-): StudentRow[] {
+export function byStudent(questions: Question[], attempts: Attempt[]): StudentRow[] {
   const rows = new Map<number | null, StudentRow>()
   const touch = (id: number | null, name: string) => {
-    const row = rows.get(id) ?? { studentId: id, name: name || '未指定学员', total: 0, due: 0, mastered: 0, accuracy: 0 }
+    const row =
+      rows.get(id) ??
+      {
+        studentId: id,
+        name: name || '未指定学员',
+        total: 0,
+        pending: 0,
+        unmastered: 0,
+        half: 0,
+        due: 0,
+        mastered: 0,
+        accuracy: 0
+      }
     rows.set(id, row)
     return row
   }
   for (const question of questions) {
     const row = touch(question.student_id, question.source?.student_name ?? '')
     row.total += 1
-    if (question.mastery === 2) row.mastered += 1
-    if (question.review && question.review.next_at <= deadlineOf(question.student_id)) row.due += 1
+    if (question.mastery === 2) {
+      row.mastered += 1
+    } else {
+      row.pending += 1
+      row.due += 1
+      if (question.mastery === 1) row.half += 1
+      else row.unmastered += 1
+    }
   }
   const attemptAgg = new Map<number | null, { total: number; right: number }>()
   for (const attempt of attempts) {
@@ -204,7 +269,7 @@ export function byStudent(
     const row = rows.get(id)
     if (row) row.accuracy = agg.total ? agg.right / agg.total : 0
   }
-  return [...rows.values()].sort((a, b) => b.total - a.total)
+  return [...rows.values()].sort((a, b) => b.pending - a.pending || b.total - a.total)
 }
 
 export function percent(value: number): string {

@@ -21,7 +21,8 @@ export interface StatsReportInput {
   tags: TagRow[]
   focus: KnowledgeRow[]
   trend: Bucket[]
-  dueCount: number
+  /** 当前全量待攻克（未掌握 + 半懂）题数，不受统计时间范围限制 */
+  pendingCount: number
   samples: ReportSample[]
   generatedAt: string
 }
@@ -46,13 +47,13 @@ function sectionList(items: string[], empty = '暂无数据'): string {
 
 /** 把统计结果整理成「人话 + 数字」的提示词 */
 export function buildStatsPrompt(input: StatsReportInput): { system: string; user: string } {
-  const { summary, knowledge, tags, focus, trend, dueCount, samples } = input
+  const { summary, knowledge, tags, focus, trend, pendingCount, samples } = input
   const masteryRate = summary.total ? summary.mastered / summary.total : 0
   const rangeText = rangeLabel(input.range)
 
   const trendLines = trend
-    .filter((bucket) => bucket.added || bucket.attempts)
-    .map((bucket) => `${bucket.label} 当周：新增 ${bucket.added} 题 / 作答 ${bucket.attempts} 次 / 正确率 ${bucket.attempts ? percent(bucket.accuracy) : '无作答'}`)
+    .filter((bucket) => bucket.added || bucket.mastered)
+    .map((bucket) => `${bucket.label} 当周：新增错题 ${bucket.added} 题 / 攻克掌握 ${bucket.mastered} 题`)
 
   const tagLines = tags.slice(0, 8).map((tag) => `${tag.tag}：${tag.count} 道（占 ${percent(tag.ratio)}）`)
 
@@ -60,14 +61,12 @@ export function buildStatsPrompt(input: StatsReportInput): { system: string; use
     .slice(0, 12)
     .map(
       (row) =>
-        `${row.name}：错题 ${row.count} 道，已掌握 ${row.mastered} 道（掌握率 ${percent(row.count ? row.mastered / row.count : 0)}），练习正确率 ${
-          row.accuracy ? percent(row.accuracy) : '尚未练习'
-        }，累计做错 ${row.wrongCount} 次`
+        `${row.name}：错题 ${row.count} 道，待攻克 ${row.pending} 道，已掌握 ${row.mastered} 道（掌握率 ${percent(row.masteryRate)}），累计做错 ${row.wrongCount} 次`
     )
 
   const focusLines = focus
     .slice(0, 6)
-    .map((row) => `${row.name}：${row.count} 道错题，练习正确率 ${row.accuracy ? percent(row.accuracy) : '尚未练习'}`)
+    .map((row) => `${row.name}：共 ${row.count} 题，待攻克 ${row.pending} 题，掌握率 ${percent(row.masteryRate)}，累计做错 ${row.wrongCount} 次`)
 
   const sampleLines = samples
     .slice(0, 18)
@@ -89,14 +88,12 @@ export function buildStatsPrompt(input: StatsReportInput): { system: string; use
     '',
     '【整体数据】',
     `错题共 ${summary.total} 道：已掌握 ${summary.mastered} 道、半懂 ${summary.half} 道、未掌握 ${summary.unmastered} 道，掌握率 ${percent(masteryRate)}。`,
-    `待复习 ${dueCount} 道（按今天到期状态统计，不受统计范围限制）。`,
-    `练习 ${summary.sessionCount} 次，累计作答 ${summary.attemptTotal} 次，整体正确率 ${
-      summary.attemptTotal ? percent(summary.accuracy) : '暂无作答'
-    }。`,
-    `平均每题做错 ${summary.avgWrong.toFixed(1)} 次。`,
+    `当前总计待攻克（未掌握+半懂）${pendingCount} 道（不受统计时间范围限制）。`,
+    `反复错题（累计做错 ≥ 2 次）${summary.repeated} 道，平均每题做错 ${summary.avgWrong.toFixed(1)} 次。`,
+    `近 7 天新增错题 ${summary.newThisWeek} 道，攻克转为已掌握 ${summary.fixedThisWeek} 道。`,
     '',
-    '【新增错题与作答趋势】',
-    sectionList(trendLines, '该范围内没有新增错题与作答记录'),
+    '【近 8 周新增与攻克趋势】',
+    sectionList(trendLines, '该范围内没有新增错题或攻克记录'),
     '',
     '【错因分布】',
     sectionList(tagLines, '题目尚未标注错因，可结合题目样本与知识点推断，但要说明这是推测'),
@@ -104,8 +101,8 @@ export function buildStatsPrompt(input: StatsReportInput): { system: string; use
     '【知识点掌握】',
     sectionList(knowledgeLines, '题目尚未标注知识点'),
     '',
-    '【系统判定的重点攻坚（错题多且正确率低）】',
-    sectionList(focusLines, '样本不足，暂未形成重点攻坚项'),
+    '【系统判定的重点攻坚（待攻克多且掌握率低）】',
+    sectionList(focusLines, '暂无待攻克重点项'),
     '',
     '【题目样本】',
     sectionList(sampleLines, '无题目样本'),
@@ -113,11 +110,11 @@ export function buildStatsPrompt(input: StatsReportInput): { system: string; use
     '请严格按以下结构输出（Markdown 二级标题，不要增删小节）：',
     ...REPORT_SECTIONS.map((title, index) => {
       const tips = [
-        '2-3 句话概括本范围的错题量、掌握率、正确率，并点出最突出的问题。',
+        '2-3 句话概括本范围的错题量、待攻克量、掌握率与反复错题情况，点出最突出的问题。',
         '按占比从高到低最多 3 条，每条写「表现 → 可能原因 → 对策」。',
         '先讲最薄弱的 2-3 个知识点，再讲相对稳固的 1-2 个，给出可验证的判断依据。',
-        '列 3 条最该优先补的内容，每条给出可执行的练习建议（练什么、练多少、怎么检查）。',
-        '3-5 条短句，分别写老师可以做什么、家长可以配合什么。'
+        '列 3 条下节课最该优先重做巩固的内容，每条给出可执行建议（先补什么、重做哪些题、怎么过关）。',
+        '3-5 条短句，分别写老师下节课可以做什么、家长在平时可以配合什么。'
       ]
       return `## ${title}\n（${tips[index]}）`
     })

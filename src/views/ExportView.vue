@@ -7,6 +7,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  ClipboardCheck,
   Download,
   FileText,
   FileDown,
@@ -26,17 +27,20 @@ import { blobToBase64 } from '../utils/base64'
 import { writeFileAt } from '../utils/storage'
 import { save } from '@tauri-apps/plugin-dialog'
 import { isTauri } from '@tauri-apps/api/core'
-import { paperOf, state, ui, updateQuestion } from '../store'
+import { createExportRecord, paperOf, pendingQuestionsOfStudent, state, ui, updateQuestion } from '../store'
 import { hasContentDoc, recognizeQuestionLayout } from '../utils/layout'
 import { hasAnswerContent } from '../utils/answer'
 import { buildLayoutImage } from '../utils/layoutImage'
+import { todayKey } from '../utils/practice'
 import { toast } from '../composables/toast'
 import AppModal from '../components/AppModal.vue'
+import ExportCheckinPanel from '../components/ExportCheckinPanel.vue'
 import ImageSizeControl from '../components/ImageSizeControl.vue'
 import { orderQuestions, shuffledIds, type QuestionOrderMode } from '../utils/questionOrder'
 import type { ExportOptions, Question } from '../types'
 
-const format = ref<ExportFormat>('pdf')
+/** 默认导出 Word（公式为原生 OMML，避免 PDF 偶发丢公式） */
+const format = ref<ExportFormat>('docx')
 const exporting = ref(false)
 const exportingLabel = ref('')
 const dragIndex = ref<number | null>(null)
@@ -76,11 +80,29 @@ const options = reactive<ExportOptions>({
 })
 
 const formats: { key: ExportFormat; label: string; desc: string; icon: typeof FileText }[] = [
+  { key: 'docx', label: FORMAT_LABELS.docx, desc: '默认推荐 · 文字可编辑，公式为 Word 原生公式', icon: FileDown },
   { key: 'pdf', label: FORMAT_LABELS.pdf, desc: '按题目文档重新排版，公式与图形清晰', icon: FileText },
-  { key: 'docx', label: FORMAT_LABELS.docx, desc: '文字可编辑，公式为 Word 原生公式', icon: FileDown },
   { key: 'pptx', label: FORMAT_LABELS.pptx, desc: '一题一页，按题目文档排版，适合投屏', icon: Presentation },
   { key: 'zip', label: FORMAT_LABELS.zip, desc: '全部题目原图 + 清单，便于归档', icon: Package }
 ]
+
+/** 当前学员待攻克题目（未掌握 + 半懂） */
+const pendingStudentQuestions = computed(() => pendingQuestionsOfStudent(ui.activeStudentId))
+const pendingCheckinCount = computed(
+  () =>
+    state.sessions.filter(
+      (s) =>
+        s.mode === 'export' &&
+        s.status === 'ongoing' &&
+        (ui.activeStudentId == null || s.student_id === ui.activeStudentId)
+    ).length
+)
+const exportRecordCount = computed(
+  () =>
+    state.sessions.filter(
+      (s) => s.mode === 'export' && (ui.activeStudentId == null || s.student_id === ui.activeStudentId)
+    ).length
+)
 
 /** 选择集（未排序）：所有勾选题目按录入/拖拽的原始顺序 */
 const baseSelectedQuestions = computed(() =>
@@ -243,12 +265,18 @@ function applyScaleToImageQuestions(value: number | null): void {
 }
 
 const defaultTitle = computed(() => {
-  const papers = new Set(selectedQuestions.value.map((q) => q.paper_id))
-  if (papers.size === 1) {
+  if (!selectedQuestions.value.length) return ''
+  const papers = new Set(selectedQuestions.value.map((q) => q.paper_id).filter((id) => id != null))
+  if (papers.size === 1 && selectedQuestions.value.every((q) => q.paper_id != null)) {
     const paper = state.papers.find((p) => p.id === selectedQuestions.value[0]?.paper_id)
-    return paper?.title ?? ''
+    if (paper?.title) return paper.title
   }
-  return selectedQuestions.value.length ? '题目精选卷' : ''
+  const studentIds = new Set(selectedQuestions.value.map((q) => q.student_id).filter((id) => id != null))
+  const studentName =
+    studentIds.size === 1
+      ? state.students.find((s) => s.id === Array.from(studentIds)[0])?.name
+      : state.students.find((s) => s.id === ui.activeStudentId)?.name
+  return studentName ? `${studentName} 错题巩固卷 ${todayKey()}` : `错题巩固卷 ${todayKey()}`
 })
 
 const defaultSubtitle = computed(() => {
@@ -301,6 +329,16 @@ function removeQuestion(id: number) {
 function addAll() {
   ui.exportIds = state.questions.map((q) => q.id)
   toast(`已添加全部 ${ui.exportIds.length} 道题目`, 'success', 1800)
+}
+
+function selectPending() {
+  const list = pendingStudentQuestions.value
+  if (!list.length) {
+    toast('当前没有未掌握或半懂的错题', 'info', 2600)
+    return
+  }
+  ui.exportIds = list.map((q) => q.id)
+  toast(`已选中 ${list.length} 道待攻克错题（未掌握 + 半懂）`, 'success', 2200)
 }
 
 function clearAll() {
@@ -361,9 +399,10 @@ async function runExport(list: Question[]) {
     const { blob, filename, warnings } = await exportQuestions(format.value, list, finalOptions, ({ done, total }) => {
       exportingLabel.value = `正在排版第 ${Math.min(done + 1, total)}/${total} 题…`
     })
+    let saved = false
     if (isTauri()) {
       exportingLabel.value = '请选择保存位置…'
-      const ext = filename.split('.').pop()?.toLowerCase() || 'pdf'
+      const ext = filename.split('.').pop()?.toLowerCase() || 'docx'
       const path = await save({
         defaultPath: filename,
         filters: [{ name: ext.toUpperCase(), extensions: [ext] }]
@@ -371,11 +410,24 @@ async function runExport(list: Question[]) {
       if (!path) return
       exportingLabel.value = '正在写入文件…'
       await writeFileAt(path, await blobToBase64(blob))
-      toast(`已导出到：${path}`, 'success', 5000)
+      saved = true
+      toast(`已导出到：${path}（已生成重做单，做完后可按题号登记掌握度）`, 'success', 5200)
     } else {
       exportingLabel.value = '正在写入文件…'
       downloadBlob(blob, filename)
-      toast(`已导出「${filename}」`, 'success', 4000)
+      saved = true
+      toast(`已导出「${filename}」（已生成重做单，做完后可按题号登记掌握度）`, 'success', 4600)
+    }
+    if (saved) {
+      const studentIds = new Set(list.map((q) => q.student_id).filter((id): id is number => id != null))
+      const recordStudentId = studentIds.size === 1 ? Array.from(studentIds)[0] : ui.activeStudentId ?? null
+      const record = await createExportRecord({
+        questionIds: list.map((q) => q.id),
+        title: finalOptions.title,
+        studentId: recordStudentId,
+        format: format.value
+      })
+      ui.practiceSessionId = record.id
     }
     if (warnings.length) {
       const detail = warnings.slice(0, 2).join('；')
@@ -448,10 +500,40 @@ function setContentMode(mode: 'auto' | 'image') {
 </script>
 
 <template>
-  <div class="view">
+  <div class="view export-page">
+    <div class="export-subnav">
+      <button
+        class="subnav-tab"
+        :class="{ active: ui.exportTab === 'export' }"
+        @click="ui.exportTab = 'export'"
+      >
+        <FileDown :size="14" />
+        <span>导出错题卷</span>
+        <span v-if="selectedQuestions.length" class="subnav-badge">{{ selectedQuestions.length }}</span>
+      </button>
+      <button
+        class="subnav-tab"
+        :class="{ active: ui.exportTab === 'checkin' }"
+        @click="ui.exportTab = 'checkin'"
+      >
+        <ClipboardCheck :size="14" />
+        <span>重做单登记</span>
+        <span v-if="pendingCheckinCount" class="subnav-badge is-warn">{{ pendingCheckinCount }} 待登记</span>
+        <span v-else-if="exportRecordCount" class="subnav-badge">{{ exportRecordCount }}</span>
+      </button>
+      <div class="toolbar-spacer" />
+      <span class="hint">导出后自动留存重做单，学生做完即可按纸质卷题号逐题登记掌握度</span>
+    </div>
+
+    <ExportCheckinPanel v-if="ui.exportTab === 'checkin'" />
+
+    <div v-else class="export-body">
     <div class="export-main">
       <div class="export-toolbar">
         <span class="hint">已选 <strong style="color: var(--text)">{{ selectedQuestions.length }}</strong> 道题</span>
+        <button class="btn btn-sm btn-primary" :disabled="!pendingStudentQuestions.length" @click="selectPending">
+          <FileDown :size="13" /> 一键选未掌握/半懂 ({{ pendingStudentQuestions.length }})
+        </button>
         <button class="btn btn-ghost btn-sm" @click="ui.view = 'bank'"><ArrowLeft :size="13" /> 返回题库挑选</button>
         <button class="btn btn-ghost btn-sm" :disabled="!totalQuestions || ui.exportIds.length === totalQuestions" @click="addAll">全选题库</button>
         <button v-if="ui.exportIds.length" class="btn btn-ghost btn-sm" @click="clearAll">清空</button>
@@ -485,9 +567,12 @@ function setContentMode(mode: 'auto' | 'image') {
         <div v-if="!selectedQuestions.length" class="empty">
           <div class="empty-icon"><Package :size="24" /></div>
           <div class="empty-title">还没有选择题目</div>
-          <div class="empty-desc">到题库勾选题目，或使用上方「从题库添加」快速挑选。选中的题目会按下面的顺序排版。</div>
-          <div style="display: flex; gap: 8px; margin-top: 6px">
-            <button class="btn btn-primary" @click="ui.view = 'bank'">去题库挑选</button>
+          <div class="empty-desc">可以一键带入当前学员所有未掌握与半懂的错题，或到错题本里手动勾选。</div>
+          <div style="display: flex; gap: 8px; margin-top: 6px; flex-wrap: wrap; justify-content: center">
+            <button v-if="pendingStudentQuestions.length" class="btn btn-primary" @click="selectPending">
+              <FileDown :size="14" /> 一键选未掌握/半懂 ({{ pendingStudentQuestions.length }})
+            </button>
+            <button class="btn" :class="{ 'btn-primary': !pendingStudentQuestions.length }" @click="ui.view = 'bank'">去错题本挑选</button>
             <button class="btn" @click="showLibrary = true"><Plus :size="14" /> 从题库添加</button>
           </div>
         </div>
@@ -694,9 +779,10 @@ function setContentMode(mode: 'auto' | 'image') {
         <template v-else>
           导出说明：PDF / Word / PPT 按「题目文档」的结构化内容重新排版，ZIP 始终导出题目原图。未识别的图片题按原图尺寸或右侧「宽」比例导出；想全部出原图可直接选「原图导出」。
         </template>
-        点击导出会弹出保存位置选择窗口。
+        点击导出会弹出保存位置选择窗口；导出完成后将自动生成一份重做单，方便后续按题号登记掌握情况。
       </div>
     </aside>
+    </div>
   </div>
 
   <AppModal v-if="missingOpen" title="有题目还没有填写参考答案" :width="640" @close="missingOpen = false">
@@ -783,6 +869,62 @@ function setContentMode(mode: 'auto' | 'image') {
 </template>
 
 <style scoped>
+.export-page {
+  flex-direction: column;
+}
+.export-subnav {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  background: #fff;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.subnav-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-2);
+  cursor: pointer;
+  transition: all 0.14s;
+}
+.subnav-tab:hover {
+  background: #f4f6fc;
+  color: var(--text);
+}
+.subnav-tab.active {
+  background: #eef1ff;
+  border-color: #d6ddfb;
+  color: #4338ca;
+}
+.subnav-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(67, 56, 202, 0.1);
+  color: #4338ca;
+}
+.subnav-badge.is-warn {
+  background: #fff4ed;
+  color: #c2410c;
+  border: 1px solid #fed7aa;
+}
+.export-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
 .export-main {
   flex: 1;
   min-width: 0;

@@ -1,19 +1,17 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { BarChart3, Check, ChevronDown, CloudUpload, FilePlus2, Library, Loader2, Scissors, Settings, Target, Users } from 'lucide-vue-next'
+import { BarChart3, Check, ChevronDown, CloudUpload, FileDown, FilePlus2, Library, Loader2, Scissors, Settings, Users } from 'lucide-vue-next'
 import { isTauri } from '@tauri-apps/api/core'
 import ToastHost from './components/ToastHost.vue'
 import StudentsView from './views/StudentsView.vue'
 import ImportView from './views/ImportView.vue'
 import CutView from './views/CutView.vue'
 import BankView from './views/BankView.vue'
-import PracticeView from './views/PracticeView.vue'
 import StatsView from './views/StatsView.vue'
 import ExportView from './views/ExportView.vue'
 import SettingsView from './views/SettingsView.vue'
 import {
   initStore,
-  nextLessonDate,
   PENDING_ANSWER_FLAG,
   runWebdavSync,
   setActiveStudent,
@@ -26,7 +24,6 @@ import {
 import { changeDataDir, getStorageState } from './utils/storage'
 import { toast } from './composables/toast'
 import { subjectName } from './utils/label'
-import { isDue } from './utils/practice'
 import type { Student } from './types'
 import logoUrl from './assets/logo.png'
 
@@ -37,9 +34,8 @@ const views = {
   import: ImportView,
   cut: CutView,
   bank: BankView,
-  practice: PracticeView,
-  stats: StatsView,
   export: ExportView,
+  stats: StatsView,
   settings: SettingsView
 }
 
@@ -48,7 +44,7 @@ const navItems: { key: ViewKey; label: string; icon: typeof FilePlus2 }[] = [
   { key: 'import', label: '录入', icon: FilePlus2 },
   { key: 'cut', label: '切割', icon: Scissors },
   { key: 'bank', label: '错题本', icon: Library },
-  { key: 'practice', label: '练习', icon: Target },
+  { key: 'export', label: '导出与登记', icon: FileDown },
   { key: 'stats', label: '统计', icon: BarChart3 }
 ]
 
@@ -78,9 +74,20 @@ function pickStudent(student: Student) {
 const scopedQuestions = computed(() =>
   ui.activeStudentId == null ? state.questions : state.questions.filter((q) => q.student_id === ui.activeStudentId)
 )
-/** 到期 = 下次上课日之前该复查的题（周课节奏，不按「今天」算） */
-const lessonDeadline = computed(() => nextLessonDate(ui.activeStudentId))
-const dueCount = computed(() => scopedQuestions.value.filter((q) => isDue(q, lessonDeadline.value)).length)
+/** 待攻克（未掌握 + 半懂） */
+const unmasteredCount = computed(() => scopedQuestions.value.filter((q) => q.mastery === 0).length)
+const halfCount = computed(() => scopedQuestions.value.filter((q) => q.mastery === 1).length)
+const pendingCount = computed(() => unmasteredCount.value + halfCount.value)
+/** 当前学员待登记的导出重做单数量 */
+const pendingCheckinCount = computed(
+  () =>
+    state.sessions.filter(
+      (s) =>
+        s.mode === 'export' &&
+        s.status === 'ongoing' &&
+        (ui.activeStudentId == null || s.student_id === ui.activeStudentId)
+    ).length
+)
 
 /** 配置过 WebDAV 才在顶栏露出同步入口，避免给没用同步的人增加噪音 */
 const canSync = computed(() => webdavConfigured())
@@ -102,27 +109,30 @@ const topbar = computed<{ title: string; subtitle: string }>(() => {
     case 'bank':
       return {
         title: '错题本',
-        subtitle: `${scopedQuestions.value.length} 道错题 · ${new Set(scopedQuestions.value.flatMap((q) => q.knowledge)).size} 个知识点 · 下次课复查 ${dueCount.value} 题`
+        subtitle: `${scopedQuestions.value.length} 道错题 · 待攻克 ${pendingCount.value} 题（未掌握 ${unmasteredCount.value} / 半懂 ${halfCount.value}）`
       }
-    case 'practice':
+    case 'export':
       return {
-        title: '练习与测试',
-        subtitle: dueCount.value
-          ? `下次课（${lessonDeadline.value.slice(5)}）要复查 ${dueCount.value} 题`
-          : '组卷、作答、判对错，结果自动更新掌握度与下次复查时间'
+        title: '导出与掌握度登记',
+        subtitle: pendingCheckinCount.value
+          ? `当前有 ${pendingCheckinCount.value} 份待登记重做单 · 已选导出 ${ui.exportIds.length} 题`
+          : ui.exportIds.length
+            ? `已选择 ${ui.exportIds.length} 道题 · 默认导出 Word`
+            : '手动勾选或一键导出未掌握与半懂错题，学生做完后按题号登记掌握情况'
       }
     case 'stats':
-      return { title: '学情统计', subtitle: `${who || '全部学员'}错题 ${scopedQuestions.value.length} 道 · ${state.sessions.filter((s) => s.status === 'done').length} 次练习记录` }
-    case 'export':
-      return { title: '导出错题本', subtitle: ui.exportIds.length ? `已选择 ${ui.exportIds.length} 道题` : '勾选题目，导出可打印的错题本' }
+      return {
+        title: '学情统计',
+        subtitle: `${who || '全部学员'}错题 ${scopedQuestions.value.length} 道 · 待攻克 ${pendingCount.value} 题`
+      }
     case 'settings':
-      return { title: '设置', subtitle: '配置 AI 接口与本地数据' }
+      return { title: '设置', subtitle: '配置 AI 接口、同步与本地数据' }
   }
 })
 
 function badgeFor(key: ViewKey): number | string | null {
   if (key === 'bank') return scopedQuestions.value.length || null
-  if (key === 'practice') return dueCount.value || null
+  if (key === 'export') return pendingCheckinCount.value || ui.exportIds.length || null
   if (key === 'cut') return state.papers.length || null
   return null
 }

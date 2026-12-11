@@ -1,9 +1,8 @@
 import { db } from '../db'
-import type { KnowledgePoint, Paper, Question, QuestionSource } from '../types'
+import type { KnowledgePoint, Mastery, Paper, Question, QuestionSource } from '../types'
 import { contextOf, emptySource, normalizeSource, sourceOfPaper } from '../utils/snapshot'
-import { reviewForMastery, todayKey } from '../utils/practice'
+import { todayKey } from '../utils/practice'
 import { state, ui } from './state'
-import { cadenceOf, nextLessonDate } from './cadence'
 
 function withoutId<T extends { id: number }>(value: T): Omit<T, 'id'> {
   const { id: _ignored, ...rest } = value
@@ -84,8 +83,8 @@ export async function createQuestion(input: CreateQuestionInput): Promise<Questi
     mastery: input.mastery ?? 0,
     wrong_count: input.wrong_count ?? 1,
     last_wrong_at: input.last_wrong_at ?? todayKey(),
-    // 新错题排到「下次课」复查，形成课次循环的起点
-    review: input.review ?? reviewForMastery(0, cadenceOf(), todayKey(), nextLessonDate(studentId)),
+    mastered_at: input.mastery === 2 ? input.mastered_at ?? todayKey() : undefined,
+    review: undefined,
     starred: input.starred
   }
   const id = await db.put('questions', withoutId(question))
@@ -119,9 +118,55 @@ export async function deleteQuestion(id: number): Promise<void> {
   ui.reviewIds = ui.reviewIds.filter((x) => x !== id)
 }
 
-/** 批量更新（批量改错因/掌握度/学员归属时用，避免逐条 await 卡顿） */
+/** 批量更新（批量改错因/掌握度/学员归属时用） */
 export async function updateQuestions(ids: number[], patch: Partial<Question>): Promise<void> {
   for (const id of ids) await updateQuestion(id, patch)
+}
+
+/** 统一修改单题掌握度（不启用自动复习排程；转为已掌握时记 mastered_at） */
+export async function setQuestionMastery(
+  id: number,
+  mastery: Mastery,
+  options: { countWrong?: boolean; errorTags?: string[] } = {}
+): Promise<void> {
+  const question = state.questions.find((q) => q.id === id)
+  if (!question) return
+  const today = todayKey()
+  const patch: Partial<Question> = {
+    mastery,
+    review: undefined,
+    mastered_at: mastery === 2 ? question.mastered_at || today : undefined
+  }
+  if (mastery !== 2 && options.countWrong) {
+    patch.wrong_count = (question.wrong_count || 0) + 1
+    patch.last_wrong_at = today
+  }
+  if (options.errorTags !== undefined) {
+    patch.error_tags = [...options.errorTags]
+  }
+  await updateQuestion(id, patch)
+}
+
+/** 批量设置掌握度（覆盖所选全部题目，不做结案跳过） */
+export async function setQuestionsMastery(
+  ids: number[],
+  mastery: Mastery,
+  options: { countWrong?: boolean } = {}
+): Promise<number> {
+  let updated = 0
+  for (const id of ids) {
+    if (!state.questions.some((q) => q.id === id)) continue
+    await setQuestionMastery(id, mastery, options)
+    updated += 1
+  }
+  return updated
+}
+
+/** 获取指定学员（或全部）的待攻克题目（未掌握 + 半懂），按最新优先排列 */
+export function pendingQuestionsOfStudent(studentId: number | null): Question[] {
+  return questionsOfStudent(studentId)
+    .filter((q) => q.mastery !== 2)
+    .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id - a.id)
 }
 
 /** 截图速存题（未关联试卷）在全部速存题中的序号，从 1 开始，按录入顺序 */

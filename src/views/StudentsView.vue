@@ -1,13 +1,12 @@
 <script setup lang="ts">
 import { computed, reactive, ref } from 'vue'
-import { ArrowRight, CalendarClock, CheckCircle2, Pencil, Plus, Target, Trash2, UserRound, Users } from 'lucide-vue-next'
+import { Archive, ArrowRight, CheckCircle2, FileDown, Pencil, Plus, Trash2, Users } from 'lucide-vue-next'
 import AppModal from '../components/AppModal.vue'
 import LayoutSwitch from '../components/LayoutSwitch.vue'
 import { useGridLayout } from '../composables/useGridLayout'
-import { createStudent, deleteStudent, nextLessonDate, setActiveStudent, setLayoutCols, state, ui, updateStudent, visibleStudents } from '../store'
+import { createStudent, deleteStudent, pendingQuestionsOfStudent, setActiveStudent, setLayoutCols, state, ui, updateStudent, visibleStudents } from '../store'
 import { toast } from '../composables/toast'
 import { GRADES, type LayoutCols, type Student } from '../types'
-import { isDue } from '../utils/practice'
 
 const students = computed(() => visibleStudents())
 const archived = computed(() => state.students.filter((s) => s.archived))
@@ -32,15 +31,15 @@ const form = reactive({
   subjects: '' as string,
   guardian: '',
   contact: '',
-  note: '',
-  /** 下次上课日，用来判断「这次课要复查哪些题」 */
-  nextLessonAt: ''
+  note: ''
 })
 
 interface Row {
   student: Student
   total: number
-  due: number
+  pending: number
+  unmastered: number
+  half: number
   mastered: number
   papers: number
   lastAt: string
@@ -49,10 +48,14 @@ interface Row {
 const rows = computed<Row[]>(() =>
   students.value.map((student) => {
     const questions = state.questions.filter((q) => q.student_id === student.id)
+    const unmastered = questions.filter((q) => q.mastery === 0).length
+    const half = questions.filter((q) => q.mastery === 1).length
     return {
       student,
       total: questions.length,
-      due: questions.filter((q) => isDue(q, nextLessonDate(student.id))).length,
+      pending: unmastered + half,
+      unmastered,
+      half,
       mastered: questions.filter((q) => q.mastery === 2).length,
       papers: state.papers.filter((p) => p.student_id === student.id).length,
       lastAt: questions.reduce((latest, q) => (q.created_at > latest ? q.created_at : latest), '')
@@ -71,7 +74,6 @@ function openCreate() {
   form.guardian = ''
   form.contact = ''
   form.note = ''
-  form.nextLessonAt = ''
   formOpen.value = true
 }
 
@@ -84,7 +86,6 @@ function openEdit(student: Student) {
   form.guardian = student.guardian ?? ''
   form.contact = student.contact ?? ''
   form.note = student.note ?? ''
-  form.nextLessonAt = student.next_lesson_at ?? ''
   formOpen.value = true
 }
 
@@ -107,8 +108,7 @@ async function save() {
         subjects,
         guardian: form.guardian,
         contact: form.contact,
-        note: form.note,
-        next_lesson_at: form.nextLessonAt.trim() || undefined
+        note: form.note
       })
       toast('学员信息已更新', 'success')
     } else {
@@ -119,8 +119,7 @@ async function save() {
         subjects,
         guardian: form.guardian,
         contact: form.contact,
-        note: form.note,
-        next_lesson_at: form.nextLessonAt.trim() || undefined
+        note: form.note
       })
       toast(`已添加学员「${form.name.trim()}」`, 'success')
     }
@@ -135,16 +134,30 @@ async function confirmDelete() {
   const name = pendingDelete.value.name
   await deleteStudent(pendingDelete.value.id)
   pendingDelete.value = null
-  toast(`已删除学员「${name}」，其错题与练习记录仍保留，标记为未指定学员`, 'success', 4200)
+  toast(`已删除学员「${name}」，其错题与重做记录仍保留，标记为未指定学员`, 'success', 4200)
 }
 
 async function toggleArchive(student: Student) {
   await updateStudent(student.id, { archived: !student.archived })
 }
 
-async function enter(student: Student, view: 'bank' | 'practice') {
+async function enterBank(student: Student) {
   await setActiveStudent(student.id)
-  ui.view = view
+  ui.view = 'bank'
+}
+
+async function exportPending(student: Student) {
+  await setActiveStudent(student.id)
+  const pending = pendingQuestionsOfStudent(student.id)
+  if (!pending.length) {
+    toast(`「${student.name}」目前没有未掌握或半懂的错题`, 'info', 3000)
+    ui.view = 'bank'
+    return
+  }
+  ui.exportIds = pending.map((q) => q.id)
+  ui.exportTab = 'export'
+  ui.view = 'export'
+  toast(`已选中「${student.name}」的 ${pending.length} 道待攻克错题`, 'success', 2600)
 }
 
 function percent(part: number, total: number): string {
@@ -157,7 +170,7 @@ function percent(part: number, total: number): string {
     <div class="workspace students-page">
       <div class="page-head">
         <div>
-          <p>一个学员就是一本错题本。录卷时选学员，之后题库、练习、统计都按学员分开看。</p>
+          <p>一个学员就是一本错题本。录卷时选学员，之后错题本、导出与登记、统计都按学员分开看。</p>
         </div>
         <div class="page-head-actions">
           <LayoutSwitch v-model="layoutCols" :effective="gridCols" />
@@ -189,9 +202,6 @@ function percent(part: number, total: number): string {
               <div class="student-sub">
                 {{ row.student.grade }}<template v-if="row.student.school"> · {{ row.student.school }}</template>
               </div>
-              <div v-if="row.student.next_lesson_at" class="student-lesson">
-                <CalendarClock :size="11" /> 下次课 {{ row.student.next_lesson_at.slice(5) }}
-              </div>
             </div>
             <button class="btn btn-ghost btn-icon" title="编辑" @click="openEdit(row.student)"><Pencil :size="13" /></button>
           </div>
@@ -205,9 +215,9 @@ function percent(part: number, total: number): string {
               <div class="stat-num">{{ row.total }}</div>
               <div class="stat-cap">错题</div>
             </div>
-            <div class="stat-cell">
-              <div class="stat-num due">{{ row.due }}</div>
-              <div class="stat-cap">待复查</div>
+            <div class="stat-cell" :title="`未掌握 ${row.unmastered} · 半懂 ${row.half}`">
+              <div class="stat-num due">{{ row.pending }}</div>
+              <div class="stat-cap">待攻克</div>
             </div>
             <div class="stat-cell">
               <div class="stat-num ok">{{ percent(row.mastered, row.total) }}</div>
@@ -220,10 +230,12 @@ function percent(part: number, total: number): string {
           </div>
 
           <div class="student-actions">
-            <button class="btn btn-sm" @click="enter(row.student, 'bank')">错题本 <ArrowRight :size="12" /></button>
-            <button class="btn btn-sm" @click="enter(row.student, 'practice')"><Target :size="12" /> 练习</button>
+            <button class="btn btn-sm" @click="enterBank(row.student)">错题本 <ArrowRight :size="12" /></button>
+            <button class="btn btn-sm" title="一键勾选该学员所有未掌握与半懂的题去导出" @click="exportPending(row.student)">
+              <FileDown :size="12" /> 导出待攻克
+            </button>
             <button class="btn btn-ghost btn-icon" title="归档 / 取消归档" @click="toggleArchive(row.student)">
-              <CalendarClock :size="13" />
+              <Archive :size="13" />
             </button>
             <button class="btn btn-ghost btn-icon" title="删除学员" @click="pendingDelete = row.student"><Trash2 :size="13" /></button>
           </div>
@@ -232,7 +244,7 @@ function percent(part: number, total: number): string {
 
       <div v-if="unassigned.length" class="hint unassigned">
         <CheckCircle2 :size="13" />
-        还有 {{ unassigned.length }} 道错题没有归属学员。可到「题库」筛选后批量调整，或忽略（不影响练习与导出）。
+        还有 {{ unassigned.length }} 道错题没有归属学员。可到「错题本」筛选后批量调整，或忽略（不影响导出）。
       </div>
 
       <div v-if="archived.length" class="archived-block">
@@ -283,13 +295,6 @@ function percent(part: number, total: number): string {
         </div>
       </div>
       <div class="field">
-        <label class="label">下次上课日</label>
-        <input v-model="form.nextLessonAt" type="date" class="input" />
-        <div class="hint" style="margin-top: 4px">
-          用来判断「这次课要复查哪些题」。留空则按最近一次练习 + 上课周期自动推算。
-        </div>
-      </div>
-      <div class="field">
         <label class="label">备注</label>
         <input v-model="form.note" class="input" placeholder="例如：初三冲刺，重点补力学" />
       </div>
@@ -300,10 +305,10 @@ function percent(part: number, total: number): string {
     </AppModal>
 
     <AppModal v-if="pendingDelete" title="删除这个学员？" @close="pendingDelete = null">
-      <template #description>学员会被移除，但错题、试卷与练习记录都保留下来。</template>
+      <template #description>学员会被移除，但错题、试卷与导出登记记录都保留下来。</template>
       <div class="hint">
         「{{ pendingDelete?.name }}」名下的
-        {{ state.questions.filter((q) => q.student_id === pendingDelete?.id).length }} 道错题会变成「未指定学员」，仍可检索、练习、导出。
+        {{ state.questions.filter((q) => q.student_id === pendingDelete?.id).length }} 道错题会变成「未指定学员」，仍可检索与导出。
       </div>
       <template #actions>
         <button class="btn" @click="pendingDelete = null">取消</button>

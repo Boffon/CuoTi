@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import {
-  CalendarClock,
   CircleAlert,
   CircleCheck,
   CloudUpload,
@@ -32,7 +31,6 @@ import {
   ui,
   validateWebdavConfig
 } from '../store'
-import { DEFAULT_LESSON_INTERVAL_DAYS, DEFAULT_REVIEW_LESSON_STEPS } from '../types'
 import { db } from '../db'
 import { PROVIDER_PRESETS, listModels, testConnection } from '../utils/ai'
 import { disposeAllSources } from '../utils/source'
@@ -68,7 +66,7 @@ const formCheck = computed(() => {
 })
 
 function storeLabel(store: string): string {
-  if (store === 'settings') return '复习节奏'
+  if (store === 'settings') return '设置'
   return SYNC_STORE_LABELS[store as keyof typeof SYNC_STORE_LABELS] ?? store
 }
 const davLastAt = computed(() => {
@@ -124,34 +122,6 @@ async function syncNow(overwrite = false) {
   if (!(await persistDav())) return
   confirmOverwrite.value = false
   await runWebdavSync({ overwriteRemote: overwrite })
-}
-
-/** 复习节奏：上课周期与课次阶梯 */
-const rhythm = reactive({
-  lessonIntervalDays: state.settings.lessonIntervalDays ?? DEFAULT_LESSON_INTERVAL_DAYS,
-  steps: (state.settings.reviewLessonSteps ?? DEFAULT_REVIEW_LESSON_STEPS).join(',')
-})
-const savingRhythm = ref(false)
-
-async function saveRhythm() {
-  const steps = rhythm.steps
-    .split(/[，,、\s]+/)
-    .map((item) => Number(item))
-    .filter((n) => Number.isFinite(n) && n > 0)
-    .sort((a, b) => a - b)
-  const period = Math.round(Number(rhythm.lessonIntervalDays)) || DEFAULT_LESSON_INTERVAL_DAYS
-  savingRhythm.value = true
-  try {
-    await saveSettings({
-      lessonIntervalDays: Math.min(30, Math.max(1, period)),
-      reviewLessonSteps: steps.length ? Array.from(new Set(steps)) : DEFAULT_REVIEW_LESSON_STEPS
-    })
-    rhythm.lessonIntervalDays = state.settings.lessonIntervalDays ?? DEFAULT_LESSON_INTERVAL_DAYS
-    rhythm.steps = (state.settings.reviewLessonSteps ?? DEFAULT_REVIEW_LESSON_STEPS).join(',')
-    toast('复习节奏已保存，之后的判定按新课次排程', 'success', 3200)
-  } finally {
-    savingRhythm.value = false
-  }
 }
 
 const providerOptions: { key: 'deepseek' | 'qwen' | 'siliconflow' | 'custom'; label: string }[] = [
@@ -360,14 +330,18 @@ onMounted(() => {
                   {{ m.id }}{{ m.vision ? ' · 视觉' : '' }}
                 </option>
               </select>
-              <div class="hint" style="margin-top: 4px">硅基流动需要填完整模型 ID；带「视觉」的可用于识图。</div>
+              <div class="hint" style="margin-top: 4px">
+                硅基流动需要填完整模型 ID；带「视觉」的可用于识图。只做题目识别时可以留空（识别优先用下面的视觉模型），
+                但知识点推荐、题目理解、学情报告仍需要这里的对话模型。
+              </div>
             </div>
 
             <div class="field">
               <label class="label">视觉模型（识图用）</label>
               <input v-model="ai.visionModel" class="input" placeholder="如 Qwen/Qwen2.5-VL-72B-Instruct；留空则使用上面的模型" spellcheck="false" />
               <div class="hint" style="margin-top: 4px">
-                结构化识别与答案识别需要支持图片输入的模型。留空时沿用对话模型，若该模型不支持识图，识别时会给出提示。
+                结构化识别与答案识别要填「指令型」视觉模型（能按提示返回 JSON，如 Qwen2.5-VL、Qwen3-VL、GLM-4.5V）。
+                DeepSeek-OCR 这类纯 OCR 模型只输出 Markdown，不能用于结构化识别。留空时沿用对话模型。
               </div>
             </div>
 
@@ -492,7 +466,7 @@ onMounted(() => {
             </div>
 
             <div class="dav-scope">
-              <div><strong>同步范围</strong>：学员、知识点、试卷、错题（含题目图片）、练习与作答、复习节奏。</div>
+              <div><strong>同步范围</strong>：学员、知识点、试卷、错题（含题目图片）、导出重做单与掌握度登记记录。</div>
               <div><strong>不上传</strong>：原始试卷 PDF/Word（可重新导入）、AI 密钥、WebDAV 密码（只存本机）。</div>
             </div>
 
@@ -542,31 +516,6 @@ onMounted(() => {
         </div>
 
         <div>
-          <div class="card card-pad" style="margin-bottom: 16px">
-            <div class="section-title"><CalendarClock :size="16" style="color: var(--accent)" /> 复习节奏</div>
-            <div class="row-2">
-              <div class="field">
-                <label class="label">上课周期（天）</label>
-                <input v-model.number="rhythm.lessonIntervalDays" type="number" min="1" max="30" class="input" />
-                <div class="hint" style="margin-top: 4px">一对一每周一次课填 7</div>
-              </div>
-              <div class="field">
-                <label class="label">复查阶梯（课次）</label>
-                <input v-model="rhythm.steps" class="input" placeholder="1,2,4,8" spellcheck="false" />
-                <div class="hint" style="margin-top: 4px">第 1/2/4/8 次课各复查一次，走完即结案</div>
-              </div>
-            </div>
-            <div class="hint" style="margin-top: 10px; line-height: 1.7">
-              答错一律排到下次课；答对按阶梯往后推。到期清单以学员的「下次上课日」为准，不再按天累计逾期。
-            </div>
-            <div style="display: flex; justify-content: flex-end; margin-top: 10px">
-              <button class="btn btn-primary btn-sm" :disabled="savingRhythm" @click="saveRhythm">
-                <Loader2 v-if="savingRhythm" :size="13" class="spin" />
-                <Save v-else :size="13" /> 保存节奏
-              </button>
-            </div>
-          </div>
-
           <div class="card card-pad" style="margin-bottom: 16px">
             <div class="section-title"><Database :size="16" style="color: var(--accent)" /> 本地数据</div>
             <div class="stat-grid">

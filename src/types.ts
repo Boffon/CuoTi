@@ -188,7 +188,9 @@ export interface Question {
   wrong_count: number
   /** 最近一次做错时间 */
   last_wrong_at?: string
-  /** 复习排程；未开启排程时为空 */
+  /** 标记为已掌握的日期 YYYY-MM-DD，用于统计攻克进度 */
+  mastered_at?: string
+  /** @deprecated 旧版复习排程，保留字段兼容老数据与同步 */
   review?: ReviewPlan
   /** 重点标记，练习组卷时可优先选 */
   starred?: boolean
@@ -203,21 +205,22 @@ export interface KnowledgePoint {
   subject: string
 }
 
-/** 练习会话：一次组卷 = 一条记录 */
+/** 导出重做单（或历史练习会话）：一次导出/重做 = 一条记录 */
 export interface PracticeSession {
   id: number
   /** 跨设备同步身份键；首次同步时生成并固化，之后不再变化 */
   uid?: string
   student_id: number | null
   title: string
-  /** review 到期复习 / custom 自主组卷 / wrong 错题重做 */
-  mode: 'review' | 'custom' | 'wrong'
+  /** export 导出重做单；其余值为兼容历史数据 */
+  mode: 'export' | 'review' | 'custom' | 'wrong'
   question_ids: number[]
   status: 'ongoing' | 'done' | 'abandoned'
   started_at: string
   finished_at?: string
-  /** 本次做对题数（完成后回填，便于列表直接展示） */
+  /** 本次已掌握题数（登记后回填，便于列表直接展示） */
   right_count?: number
+  /** 导出格式或补充备注 */
   note?: string
 }
 

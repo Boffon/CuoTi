@@ -7,10 +7,10 @@ import {
   ChevronLeft,
   ChevronRight,
   ClipboardPaste,
+  FileDown,
   Filter,
   Loader2,
   Maximize2,
-  Play,
   RotateCcw,
   Save,
   Search,
@@ -30,18 +30,17 @@ import { useGridLayout } from '../composables/useGridLayout'
 import {
   addKnowledgePoint,
   batchLayout,
-  cadenceOf,
   contextOfQuestion,
-  nextLessonDate,
   deleteQuestion,
   paperOf,
   quickIndexOf,
   removePendingAnswer,
   setLayoutCols,
+  setQuestionMastery,
+  setQuestionsMastery,
   state,
   ui,
   updateQuestion,
-  updateQuestions,
   type PendingAnswer
 } from '../store'
 import { toast } from '../composables/toast'
@@ -56,13 +55,12 @@ import {
 import { buildLayoutImage, cropRegionsImage } from '../utils/layoutImage'
 import { requestStopBatchRecognition, startBatchRecognition } from '../utils/batchRecognition'
 import { normalizeRecognizedDoc } from '../utils/reflow'
-import { nextReview, reviewForMastery, todayKey } from '../utils/practice'
 import { answerTag, questionTag, quickTag, subjectName } from '../utils/label'
 import { answerSourceLabel, hasAnswerContent, isImageOnlyAnswer } from '../utils/answer'
 import { compressImage } from '../utils/image'
 import { invertIdSelection, selectAllIds, toggleIdSelection } from '../utils/selection'
 import { sortBankQuestions, type BankSortMode } from '../utils/questionOrder'
-import { COMMON_SUBJECTS, DIFFICULTY_LABELS, MASTERY_META, QUESTION_TYPES, TYPE_BADGE_CLASS, GRADES, DEFAULT_ERROR_TAGS, type AnswerBlock, type AttemptResult, type ContentDoc, type LayoutCols, type Mastery, type Question } from '../types'
+import { COMMON_SUBJECTS, DIFFICULTY_LABELS, MASTERY_META, QUESTION_TYPES, TYPE_BADGE_CLASS, GRADES, DEFAULT_ERROR_TAGS, type AnswerBlock, type ContentDoc, type LayoutCols, type Mastery, type Question } from '../types'
 
 const keyword = ref(ui.bankKeyword || '')
 const filterSubject = ref('')
@@ -363,47 +361,63 @@ function sourceLine(question: Question): string {
   return parts.filter(Boolean).join(' · ') || '未指定来源'
 }
 
-/** 批量把选中的题标为已掌握（同时退出复习队列） */
+/** 当前筛选学员范围内所有「待攻克」（未掌握 + 半懂）题目，按最新优先排序 */
+const pendingExportQuestions = computed(() => {
+  const sid = filterStudent.value === '' ? null : Number(filterStudent.value)
+  return state.questions
+    .filter((q) => (sid == null ? true : q.student_id === sid) && q.mastery !== 2)
+    .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id - a.id)
+})
+
+/** 批量把选中的题标为已掌握 */
 async function markMastered() {
   if (!ui.exportIds.length) return
-  await updateQuestions(ui.exportIds, { mastery: 2 as Mastery, review: undefined })
-  toast(`已把 ${ui.exportIds.length} 道题标记为已掌握`, 'success', 2600)
+  const count = await setQuestionsMastery(ui.exportIds, 2)
+  if (draft.value && ui.exportIds.includes(draft.value.id)) {
+    const latest = state.questions.find((q) => q.id === draft.value!.id)
+    if (latest) {
+      draft.value.mastery = latest.mastery
+      draft.value.mastered_at = latest.mastered_at
+    }
+  }
+  toast(`已把 ${count} 道题标记为已掌握`, 'success', 2600)
 }
 
-/**
- * 本课批量判定：对选中题目统一给「会了 / 半会 / 不会」，
- * 掌握度与下次复查时间按当前课次节奏推进；不写作答记录，不影响练习正确率。
- */
-async function judgeSelected(result: AttemptResult): Promise<void> {
+/** 批量设置掌握度（三档：未掌握 / 半懂 / 已掌握） */
+async function applyBulkMastery(level: Mastery, countWrong = false): Promise<void> {
   const ids = [...ui.exportIds]
   if (!ids.length) return
   judging.value = true
-  let updated = 0
-  let skipped = 0
   try {
-    for (const id of ids) {
-      const question = state.questions.find((q) => q.id === id)
-      if (!question) continue
-      // 已经结案（无复查计划）的题，判「会了」不必重新开一轮
-      if (result === 'right' && !question.review) {
-        skipped += 1
-        continue
+    const updated = await setQuestionsMastery(ids, level, { countWrong })
+    if (draft.value && ids.includes(draft.value.id)) {
+      const latest = state.questions.find((q) => q.id === draft.value!.id)
+      if (latest) {
+        draft.value.mastery = latest.mastery
+        draft.value.wrong_count = latest.wrong_count
+        draft.value.last_wrong_at = latest.last_wrong_at
+        draft.value.mastered_at = latest.mastered_at
       }
-      const outcome = nextReview(question.review, result, cadenceOf(), todayKey(), nextLessonDate(question.student_id))
-      await updateQuestion(id, {
-        mastery: outcome.mastery,
-        review: outcome.review,
-        wrong_count: (question.wrong_count || 0) + outcome.wrong_delta,
-        last_wrong_at: result === 'right' ? question.last_wrong_at : todayKey()
-      })
-      updated += 1
     }
     lessonJudgeOpen.value = false
-    const tail = skipped ? `，${skipped} 道已结案未改动` : ''
-    toast(`已判定 ${updated} 道题${tail}`, 'success', 3000)
+    toast(`已把 ${updated} 道题设为「${MASTERY_META[level].label}」`, 'success', 2800)
   } finally {
     judging.value = false
   }
+}
+
+/** 卡片上一步点击循环切换掌握度：未掌握 → 半懂 → 已掌握 → 未掌握 */
+async function cycleMastery(question: Question): Promise<void> {
+  const next = (((question.mastery ?? 0) + 1) % 3) as Mastery
+  await setQuestionMastery(question.id, next)
+  if (draft.value?.id === question.id) {
+    const latest = state.questions.find((q) => q.id === question.id)
+    if (latest) {
+      draft.value.mastery = latest.mastery
+      draft.value.mastered_at = latest.mastered_at
+    }
+  }
+  toast(`已标记为「${MASTERY_META[next].label}」`, 'success', 1600)
 }
 
 /** 批量打错因标签 */
@@ -421,12 +435,16 @@ async function tagSelected(tag: string) {
   toast(`已给 ${ui.exportIds.length} 道题打上「${tag}」`, 'success', 2600)
 }
 
-/** 切换掌握度：标记已掌握时同时退出复习队列，改回未掌握则重新排到今天 */
+/** 切换单题掌握度 */
 async function setMastery(level: Mastery) {
   const question = draft.value
   if (!question) return
-  question.mastery = level
-  await updateQuestion(question.id, { mastery: level, review: reviewForMastery(level, cadenceOf(), todayKey(), nextLessonDate(question.student_id)) })
+  await setQuestionMastery(question.id, level)
+  const latest = state.questions.find((q) => q.id === question.id)
+  if (latest) {
+    question.mastery = latest.mastery
+    question.mastered_at = latest.mastered_at
+  }
   toast(`已标记为「${MASTERY_META[level].label}」`, 'success', 2000)
 }
 
@@ -552,26 +570,17 @@ function clearSelection() {
   ui.exportIds = []
 }
 
-/** 把题库勾选复制为复习清单；之后调整复习勾选不会改动导出清单 */
-function goReviewSelected() {
-  if (!ui.exportIds.length) {
-    toast('请先勾选需要复习的题目', 'warning')
+/** 一键选中当前学员所有未掌握和半懂的错题并前往导出 */
+function goExportPending() {
+  const list = pendingExportQuestions.value
+  if (!list.length) {
+    toast('当前没有未掌握或半懂的错题', 'info', 2600)
     return
   }
-  // 复习按当前学员口径：在「全部学员」视图下勾了别人的题时不混入本次复习
-  const target = ui.activeStudentId
-  const picked = ui.exportIds.filter((id) => {
-    if (target == null) return true
-    return state.questions.find((question) => question.id === id)?.student_id === target
-  })
-  if (!picked.length) {
-    toast('勾选的题目不属于当前学员，请先切换学员或重新勾选', 'warning', 4200)
-    return
-  }
-  ui.reviewIds = [...picked]
-  const skipped = ui.exportIds.length - picked.length
-  if (skipped) toast(`已带入 ${picked.length} 道题，${skipped} 道不属于当前学员已忽略`, 'info', 3200)
-  ui.view = 'practice'
+  ui.exportIds = list.map((q) => q.id)
+  ui.exportTab = 'export'
+  ui.view = 'export'
+  toast(`已带入 ${list.length} 道待攻克错题（未掌握 + 半懂）`, 'success', 2400)
 }
 
 function goExport() {
@@ -579,6 +588,7 @@ function goExport() {
     toast('请先勾选需要导出的题目', 'warning')
     return
   }
+  ui.exportTab = 'export'
   ui.view = 'export'
 }
 
@@ -1150,6 +1160,14 @@ onBeforeUnmount(() => {
           <button class="btn btn-sm" :disabled="!filtered.length" @click="selectAllVisible"><Check :size="13" /> 全选结果</button>
           <button class="btn btn-sm" :disabled="!filtered.length" title="反选全部筛选结果，不只当前页" @click="invertVisibleSelection">反选结果</button>
           <button v-if="ui.exportIds.length" class="btn btn-ghost btn-sm" @click="clearSelection">取消全选</button>
+          <button
+            class="btn btn-sm"
+            :disabled="!pendingExportQuestions.length"
+            title="一键导出当前学员所有未掌握和半懂的错题"
+            @click="goExportPending"
+          >
+            <FileDown :size="13" /> 导出未掌握/半懂 ({{ pendingExportQuestions.length }})
+          </button>
           <button class="btn btn-primary btn-sm" :disabled="!ui.exportIds.length" @click="goExport">
             导出所选 {{ ui.exportIds.length ? `(${ui.exportIds.length})` : '' }}
             <ArrowRight :size="13" />
@@ -1200,17 +1218,13 @@ onBeforeUnmount(() => {
 
           <div class="toolbar-spacer" />
           <template v-if="ui.exportIds.length">
-            <button class="btn btn-sm" title="直接结案，不再安排复查" @click="markMastered">
+            <button class="btn btn-sm" title="把所选题目全部标为已掌握" @click="markMastered">
               <Check :size="12" /> 标记已掌握
             </button>
-            <button class="btn btn-sm btn-ai" title="按「会了 / 半会 / 不会」批量判定，自动排下次复查" @click="lessonJudgeOpen = true">
-              <Sparkles :size="12" /> 本课判定
+            <button class="btn btn-sm btn-ai" title="把所选题目统一设为未掌握 / 半懂 / 已掌握" @click="lessonJudgeOpen = true">
+              <Sparkles :size="12" /> 批量设掌握度
             </button>
             <button class="btn btn-sm" @click="openSubjectModal"><Tag :size="12" /> 设置科目</button>
-            <button class="btn btn-sm btn-ai" title="只复习勾选题目；未勾选题目不改变掌握度与排程" @click="goReviewSelected">
-              <Play :size="12" /> 复习所选
-            </button>
-            <button class="btn btn-sm btn-ai" @click="ui.view = 'practice'"><Sparkles :size="12" /> 练习所选</button>
             <select class="select filter-select" style="width: 116px" value="" @change="onBulkTag">
               <option value="">批量打错因…</option>
               <option v-for="t in errorTagOptions" :key="t" :value="t">{{ t }}</option>
@@ -1285,9 +1299,15 @@ onBeforeUnmount(() => {
                 <span v-if="hasAnswerContent(question)" class="badge badge-amber" :title="answerSourceLabel(question)">
                   {{ isImageOnlyAnswer(question) ? '图片答案' : '已有答案' }}
                 </span>
-                <span class="mastery-badge" :class="MASTERY_META[question.mastery]?.className">
+                <button
+                  type="button"
+                  class="mastery-badge is-clickable"
+                  :class="MASTERY_META[question.mastery]?.className"
+                  title="点击切换掌握度（未掌握 → 半懂 → 已掌握）"
+                  @click.stop="cycleMastery(question)"
+                >
                   {{ MASTERY_META[question.mastery]?.label ?? '未掌握' }}
-                </span>
+                </button>
                 <span
                   v-if="question.error_tags.length"
                   class="chip err-chip"
@@ -1432,15 +1452,17 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="inspector-attr-block">
-            <span class="inspector-attr-label">来源与复习</span>
+            <span class="inspector-attr-label">来源与记录</span>
             <div class="hint" style="line-height: 1.8">
               {{ sourceLine(draft) }}<br />
               {{ contextOfQuestion(draft).subject || '未设学科' }} · {{ contextOfQuestion(draft).exam_date || '无日期' }} ·
               累计做错 {{ draft.wrong_count }} 次<br />
-              <template v-if="draft.review">
-                下次复查 {{ draft.review.next_at }}（第 {{ draft.review.stage }} 次复查 · 约 {{ draft.review.interval_days }} 天后）
+              <template v-if="draft.mastery === 2 && draft.mastered_at">
+                已掌握（{{ draft.mastered_at }}）
               </template>
-              <template v-else>已掌握，暂无复习计划</template>
+              <template v-else-if="draft.last_wrong_at">
+                最近出错：{{ draft.last_wrong_at }}
+              </template>
             </div>
           </div>
         </div>
@@ -1452,26 +1474,23 @@ onBeforeUnmount(() => {
       </template>
     </aside>
 
-    <AppModal v-if="lessonJudgeOpen" title="本课判定" :z-index="95" @close="lessonJudgeOpen = false">
+    <AppModal v-if="lessonJudgeOpen" title="批量设置掌握度" :z-index="95" @close="lessonJudgeOpen = false">
       <template #description>
-        对已选 {{ ui.exportIds.length }} 道题统一判定。只更新掌握度与下次复查时间，不写入作答记录（不影响练习正确率）。
+        对已选 {{ ui.exportIds.length }} 道题统一设置掌握状态。如需按纸质卷题号逐题登记，可在「导出与登记 → 重做单登记」中操作。
       </template>
       <div class="judge-grid">
-        <button class="judge-btn ok" :disabled="judging" @click="judgeSelected('right')">
-          <strong>都会了</strong>
-          <span>按阶梯推到第 1 / 2 / 4 / 8 次课后复查</span>
+        <button class="judge-btn ok" :disabled="judging" @click="applyBulkMastery(2)">
+          <strong>已掌握</strong>
+          <span>标为已掌握，记录攻克日期</span>
         </button>
-        <button class="judge-btn half" :disabled="judging" @click="judgeSelected('partial')">
-          <strong>半会</strong>
-          <span>排到下次课再练一遍</span>
+        <button class="judge-btn half" :disabled="judging" @click="applyBulkMastery(1, true)">
+          <strong>半懂</strong>
+          <span>标为半懂，累计错次 +1</span>
         </button>
-        <button class="judge-btn bad" :disabled="judging" @click="judgeSelected('wrong')">
-          <strong>还不会</strong>
-          <span>排到下次课重讲，错次 +1</span>
+        <button class="judge-btn bad" :disabled="judging" @click="applyBulkMastery(0, true)">
+          <strong>未掌握</strong>
+          <span>标为未掌握，累计错次 +1</span>
         </button>
-      </div>
-      <div class="hint" style="margin-top: 12px; line-height: 1.7">
-        想逐题记录用时与正确率，用「练习所选」走完整练习；这里只是课末快速收尾。
       </div>
       <template #actions>
         <button class="btn" @click="lessonJudgeOpen = false">取消</button>
@@ -2107,6 +2126,14 @@ onBeforeUnmount(() => {
   font-size: 10.5px;
   font-weight: 600;
   border: 1px solid transparent;
+}
+.mastery-badge.is-clickable {
+  cursor: pointer;
+  transition: transform 0.12s, filter 0.12s;
+}
+.mastery-badge.is-clickable:hover {
+  filter: brightness(0.95);
+  transform: translateY(-0.5px);
 }
 .mastery-badge.mastery-0 {
   background: #fdeced;

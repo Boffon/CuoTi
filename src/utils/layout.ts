@@ -72,22 +72,25 @@ export async function recognizeQuestionLayout(config: AiSettings, imageDataUrl: 
       ]
     }
   ]
+  const model = (config.visionModel || '').trim() || config.model
   const raw = await chat(config, messages, {
-    model: (config.visionModel || '').trim() || config.model,
+    model,
     temperature: 0,
     maxTokens: 4096,
     timeoutMs: 90000
   })
-  const blocks = parseLayoutBlocks(raw)
-  if (!blocks.length) throw new Error('模型未返回可用的题目内容')
-  const built = await buildContentDoc(blocks, imageDataUrl)
+  // 解析失败不再一律报错：DeepSeek-OCR 这类模型只输出 Markdown，
+  // 按纯文本逐行录入仍然可用（只是没有图形坐标），比直接失败更有价值。
+  const parsed = parseLayoutResponse(raw, model, '题目')
+  const built = await buildContentDoc(parsed.blocks, imageDataUrl)
+  const warnings = parsed.degraded ? [DEGRADED_HINT, ...built.warnings] : built.warnings
   // 识别结果落库前统一整理：收紧公式两侧空白 + 合并被版面宽度拆开的续行，
   // 用户拿到的是可直接使用的段落，不必再手动按 delete 拼接。
   const normalized = normalizeRecognizedDoc(built.doc)
   return {
     content: normalized.doc,
     text: docToPlainText(normalized.doc),
-    warnings: built.warnings,
+    warnings,
     mathCount: built.mathCount,
     figureCount: built.figureCount,
     unresolved: built.unresolved
@@ -136,21 +139,21 @@ export async function recognizeAnswerLayout(config: AiSettings, imageDataUrl: st
       ]
     }
   ]
+  const model = (config.visionModel || '').trim() || config.model
   const raw = await chat(config, messages, {
-    model: (config.visionModel || '').trim() || config.model,
+    model,
     temperature: 0,
     maxTokens: 4096,
     timeoutMs: 90000
   })
-  const layoutBlocks = parseLayoutBlocks(raw)
-  if (!layoutBlocks.length) throw new Error('模型未返回可用的答案内容')
-  const built = toAnswerBlocks(layoutBlocks)
+  const parsed = parseLayoutResponse(raw, model, '答案')
+  const built = toAnswerBlocks(parsed.blocks)
   if (!built.blocks.length) throw new Error('未识别到答案内容，请换一张更清晰的图片重试')
   return {
     blocks: built.blocks,
     text: answerBlocksToText(built.blocks),
     figureCount: built.figureCount,
-    warnings: built.warnings
+    warnings: parsed.degraded ? [DEGRADED_HINT, ...built.warnings] : built.warnings
   }
 }
 
@@ -259,6 +262,130 @@ function parseLayoutBlocks(raw: string): LayoutBlock[] {
     else result.push(block)
   }
   return result
+}
+
+/** 纯文本兜底时给用户的说明：能出内容，但没有图形坐标 */
+const DEGRADED_HINT =
+  '当前视觉模型没有按结构化 JSON 返回，已按纯文本逐行录入：文字与公式可用，但图形坐标缺失、插图已跳过。需要保留图形与独立公式块时，请把「视觉模型」换成指令型模型（如 Qwen2.5-VL-72B、Qwen3-VL、GLM-4.5V）'
+
+export interface ParsedLayoutResponse {
+  blocks: LayoutBlock[]
+  /** true 表示模型没给 JSON，走了纯文本兜底 */
+  degraded: boolean
+}
+
+/**
+ * 解析模型回复：JSON 优先，纯文本兜底。
+ *
+ * 背景：DeepSeek-OCR 这类模型只会输出 Markdown（官方提示模板就是
+ * 「Convert the document to markdown」），根本不会返回我们的 blocks 结构。
+ * 与其整条链路失败，不如把它的 Markdown 按行拆成段落录入。
+ *
+ * 但「看起来像 JSON 却解析失败」的情况（多为输出被 max_tokens 截断）不走兜底，
+ * 否则会把半截 JSON 当成正文写进题库。
+ */
+export function parseLayoutResponse(raw: string, model: string, kind: '题目' | '答案'): ParsedLayoutResponse {
+  let parseError: Error | null = null
+  let blocks: LayoutBlock[] = []
+  try {
+    blocks = parseLayoutBlocks(raw)
+  } catch (error) {
+    parseError = error instanceof Error ? error : new Error(String(error))
+  }
+  if (blocks.length) return { blocks, degraded: false }
+
+  // 只在「压根不是 JSON」时兜底；截断的 JSON 要按错误处理，不能当正文
+  const looksJson = /^[{[]/.test(raw.replace(/```(?:json)?/gi, '').trim())
+  if (!looksJson) {
+    const fallback = plainTextToBlocks(raw)
+    if (fallback.length) return { blocks: fallback, degraded: true }
+  }
+  throw new Error(explainUnusableResponse(raw, model, kind, parseError))
+}
+
+/**
+ * 把模型返回的 Markdown / 纯文本按行拆成段落块。
+ * 只做「能读」这一件事：去掉代码围栏、OCR 的 grounding 标记、表格分隔行，
+ * 单行 $$...$$ 转独立公式块，表格数据行用「 / 」连接单元格，其余每行一段。
+ */
+export function plainTextToBlocks(raw: string): LayoutBlock[] {
+  const cleaned = raw
+    .replace(/<\|det\|>[\s\S]*?<\|\/det\|>/g, '')
+    .replace(/<\|[^|>]*\|>/g, '')
+    .replace(/```[a-zA-Z]*\n?/g, '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\r\n?/g, '\n')
+
+  const blocks: LayoutBlock[] = []
+  const lines = cleaned.split('\n')
+  const mathStyle = styleOf({}, { align: 'center', gapBefore: 1 })
+  for (let index = 0; index < lines.length; index += 1) {
+    const source = lines[index]
+    let line = source.trim()
+    if (!line) continue
+    // 多行块公式：单独成行的 $$ / \[ 作开标记，一直吃到对应结束行
+    const fence = line === '$$' ? '$$' : line === '\\[' ? '\\]' : ''
+    if (fence) {
+      const collected: string[] = []
+      let closed = false
+      for (let j = index + 1; j < lines.length; j += 1) {
+        if (lines[j].trim() === fence) {
+          index = j
+          closed = true
+          break
+        }
+        collected.push(lines[j])
+      }
+      // 没闭合就当普通文本继续（跳过这个孤立的标记行）
+      if (!closed) continue
+      const latex = cleanLatex(collected.join('\n'))
+      if (latex) blocks.push({ type: 'math', latex, display: true, ...mathStyle })
+      continue
+    }
+    // markdown 表格分隔行（|---|:--:|）与水平线
+    if (/^[|\s:-]+$/.test(line) && line.includes('-')) continue
+    if (/^[-*_]{3,}$/.test(line)) continue
+    line = line.replace(/^#{1,6}\s*/, '').replace(/^[-*+]\s+/, '')
+    const display = line.match(/^\$\$(.+)\$\$$/) ?? line.match(/^\\\[(.+)\\\]$/)
+    if (display) {
+      const latex = cleanLatex(display[1])
+      if (latex) blocks.push({ type: 'math', latex, display: true, ...mathStyle })
+      continue
+    }
+    // 表格数据行：单元格用「 / 」分隔，避免整行黏成一串
+    if (/^\|.*\|$/.test(line)) {
+      line = line
+        .slice(1, -1)
+        .split('|')
+        .map((cell) => cell.trim())
+        .filter(Boolean)
+        .join(' / ')
+    }
+    const block = paragraphFromText(line, styleOf({}))
+    if (!block) continue
+    if (block.type !== 'paragraph') {
+      blocks.push(block)
+      continue
+    }
+    blocks.push(...splitParagraphLines(block))
+  }
+  return blocks
+}
+
+/** 连兜底都没内容时，按「收到的到底是什么」给出可执行的提示 */
+function explainUnusableResponse(raw: string, model: string, kind: string, error: Error | null): string {
+  const flat = raw.replace(/\s+/g, ' ').trim()
+  const head = flat.slice(0, 60)
+  // 截断优先判断：OCR 类模型根本不会输出 { 开头的 JSON，能走到这里说明是输出长度不够
+  if (flat.startsWith('{') || flat.startsWith('[')) {
+    return `${kind}识别返回的 JSON 不完整（开头「${head}」），多是被输出长度截断。可裁小区域、换更短的图，或换模型重试`
+  }
+  if (/ocr/i.test(model)) {
+    return `视觉模型「${model}」是文档 OCR 模型，只输出 Markdown 纯文本，不会按本应用的 JSON 版式返回，所以${kind}无法结构化。请把「视觉模型」改成指令型模型（如 Qwen2.5-VL-72B、Qwen3-VL、GLM-4.5V）`
+  }
+  if (!flat) return `模型没有返回任何内容（${kind}）。请重试；若持续为空，确认该模型支持图片输入`
+  return `${kind}识别没有拿到 JSON，模型返回的是普通文本（开头「${head}」），该模型可能不支持本应用的版式协议，请换用指令型视觉模型${error ? `；原始错误：${error.message}` : ''}`
 }
 
 function normalizeBlock(input: unknown): LayoutBlock | null {

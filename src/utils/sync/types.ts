@@ -9,8 +9,8 @@ export const SYNC_STORE_LABELS: Record<SyncStore, string> = {
   knowledge: '知识点',
   papers: '试卷',
   questions: '错题',
-  sessions: '练习',
-  attempts: '作答'
+  sessions: '重做单',
+  attempts: '登记明细'
 }
 
 /**

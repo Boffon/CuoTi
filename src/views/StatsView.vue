@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { BarChart3, CalendarRange, Clock, Copy, Database, Loader2, RotateCcw, Sparkles, TrendingUp } from 'lucide-vue-next'
+import { AlertTriangle, CalendarRange, Clock, Copy, Database, Loader2, RotateCcw, Sparkles, TrendingUp } from 'lucide-vue-next'
 import AppModal from '../components/AppModal.vue'
-import { clearStatsRange, nextLessonDate, setActiveStudent, setStatsRange, state, ui } from '../store'
-import { MASTERY_META, type StatsRange } from '../types'
+import { clearStatsRange, setActiveStudent, setStatsRange, state, ui } from '../store'
+import { MASTERY_META } from '../types'
 import {
   byErrorTag,
   byKnowledge,
@@ -16,7 +16,7 @@ import {
   scopeByRange,
   weeklyTrend
 } from '../utils/stats'
-import { isDue, addDays, todayKey } from '../utils/practice'
+import { addDays, todayKey } from '../utils/practice'
 import { generateStatsReport, type ReportSample, type StatsReportInput } from '../utils/report'
 import { copyText } from '../utils/clipboard'
 import { toast } from '../composables/toast'
@@ -96,32 +96,30 @@ const allScoped = computed(() =>
   )
 )
 
-/** 到期口径：下次上课日（周课节奏） */
-const lessonDeadline = computed(() => nextLessonDate(ui.activeStudentId))
 const summary = computed(() =>
-  overview(scoped.value.questions, scoped.value.attempts, scoped.value.papers, scoped.value.sessions, lessonDeadline.value)
+  overview(scoped.value.questions, scoped.value.attempts, scoped.value.papers, scoped.value.sessions)
 )
 const knowledge = computed(() => byKnowledge(scoped.value.questions, scoped.value.attempts))
 const tags = computed(() => byErrorTag(scoped.value.questions))
 const trend = computed(() => weeklyTrend(scoped.value.questions, scoped.value.attempts, 8))
-const studentRows = computed(() =>
-  byStudent(allScoped.value.questions, allScoped.value.attempts, (id) => nextLessonDate(id))
-)
+const studentRows = computed(() => byStudent(allScoped.value.questions, allScoped.value.attempts))
 
-const maxTrend = computed(() => Math.max(3, ...trend.value.map((b) => Math.max(b.added, b.attempts))))
+const maxTrend = computed(() => Math.max(3, ...trend.value.map((b) => Math.max(b.added, b.mastered))))
 const maxTag = computed(() => Math.max(1, ...tags.value.map((t) => t.count)))
 
-/** 四象限：错题多且正确率低 → 重点攻坚 */
+/** 重点攻坚：仍有待攻克（未掌握/半懂）且数量多、掌握率低的知识点 */
 const focus = computed(() =>
   knowledge.value
-    .filter((row) => row.count >= 2)
-    .sort((a, b) => b.count - a.count || a.accuracy - b.accuracy)
+    .filter((row) => row.pending > 0)
+    .sort((a, b) => b.pending - a.pending || a.masteryRate - b.masteryRate || b.wrongCount - a.wrongCount)
     .slice(0, 6)
 )
 
-/** 待复查按「下次上课日」算，刻意不受统计时间范围影响 */
-const dueCount = computed(() => base.value.questions.filter((q) => isDue(q, lessonDeadline.value)).length)
-const hasData = computed(() => scoped.value.questions.length > 0 || scoped.value.attempts.length > 0)
+/** 当前全部待攻克（未掌握 + 半懂）题数，不受统计时间范围限制 */
+const pendingCount = computed(() => base.value.questions.filter((q) => q.mastery !== 2).length)
+const pendingUnmastered = computed(() => base.value.questions.filter((q) => q.mastery === 0).length)
+const pendingHalf = computed(() => base.value.questions.filter((q) => q.mastery === 1).length)
+const hasData = computed(() => scoped.value.questions.length > 0)
 
 function barHeight(value: number): string {
   return `${Math.max(2, Math.round((value / maxTrend.value) * 100))}%`
@@ -171,7 +169,7 @@ function buildReportInput(): StatsReportInput {
     tags: tags.value,
     focus: focus.value,
     trend: trend.value,
-    dueCount: dueCount.value,
+    pendingCount: pendingCount.value,
     samples: samples.value,
     generatedAt: new Date().toLocaleString('zh-CN', { hour12: false })
   }
@@ -192,7 +190,7 @@ async function runAnalyze() {
     return
   }
   if (!hasData.value) {
-    toast('当前范围内没有错题或练习记录，换个时间段，或点「全部」用全部数据分析', 'warning', 4600)
+    toast('当前范围内没有错题数据，换个时间段，或点「全部」用全部数据分析', 'warning', 4600)
     return
   }
   reportScope.value = reportScopeOf()
@@ -257,7 +255,7 @@ watch([() => range.value?.from, () => range.value?.to, () => ui.activeStudentId]
     <div class="workspace stats-page">
       <div class="page-head">
         <div>
-          <p>数据全部由作答记录（attempts）推导：错题数、掌握率、正确率、错因分布与周趋势，口径一致不打架。</p>
+          <p>基于错题录入与掌握度登记汇总：待攻克题数、掌握率、反复错题、错因分布与近 8 周新增/攻克趋势。</p>
         </div>
         <select v-model.number="ui.activeStudentId" class="select" style="width: 168px" @change="pick(ui.activeStudentId)">
           <option :value="null">全部学员</option>
@@ -293,7 +291,7 @@ watch([() => range.value?.from, () => range.value?.to, () => ui.activeStudentId]
       </div>
       <div class="range-note hint">
         范围会持久生效：本次设置后，统计页与 AI 分析都按此口径，重启软件仍保留；点「全部」即清空回全部时间。
-        未设置范围时按全部数据分析。待复查按「下次上课日」计算，不受范围影响。
+        未设置范围时按全部数据分析。「待攻克」显示当前全量未掌握与半懂题数，不受时间范围限制。
       </div>
 
       <div class="kpi-grid">
@@ -305,40 +303,39 @@ watch([() => range.value?.from, () => range.value?.to, () => ui.activeStudentId]
         </div>
         <div class="kpi">
           <div class="kpi-icon warn"><Clock :size="16" /></div>
-          <div class="kpi-num warn">{{ dueCount }}</div>
-          <div class="kpi-cap">待复查<span class="kpi-tip">按下次课</span></div>
-          <div class="kpi-sub">近 7 天做对 {{ summary.fixedThisWeek }} 题</div>
+          <div class="kpi-num warn">{{ pendingCount }}</div>
+          <div class="kpi-cap">待攻克<span class="kpi-tip">当前全部</span></div>
+          <div class="kpi-sub">未掌握 {{ pendingUnmastered }} · 半懂 {{ pendingHalf }}</div>
         </div>
         <div class="kpi">
           <div class="kpi-icon ok"><TrendingUp :size="16" /></div>
           <div class="kpi-num ok">{{ percent(accuracyOf({ count: summary.total, mastered: summary.mastered })) }}</div>
           <div class="kpi-cap">掌握率</div>
-          <div class="kpi-sub">已掌握 {{ summary.mastered }} · 半懂 {{ summary.half }}</div>
+          <div class="kpi-sub">已掌握 {{ summary.mastered }} · 近 7 天攻克 {{ summary.fixedThisWeek }}</div>
         </div>
         <div class="kpi">
-          <div class="kpi-icon"><BarChart3 :size="16" /></div>
-          <div class="kpi-num">{{ percent(summary.accuracy) }}</div>
-          <div class="kpi-cap">练习正确率</div>
-          <div class="kpi-sub">{{ summary.attemptTotal }} 次作答 · {{ summary.sessionCount }} 次练习</div>
+          <div class="kpi-icon warn"><AlertTriangle :size="16" /></div>
+          <div class="kpi-num">{{ summary.repeated }}</div>
+          <div class="kpi-cap">反复错题<span class="kpi-tip">错 ≥ 2 次</span></div>
+          <div class="kpi-sub">平均每题错 {{ summary.avgWrong.toFixed(1) }} 次 · 已登记 {{ summary.sessionCount }} 份重做单</div>
         </div>
       </div>
 
       <div class="stats-grid">
         <div class="card card-pad">
-          <div class="section-title">近 8 周趋势</div>
+          <div class="section-title">近 8 周新增与攻克趋势</div>
           <div class="chart-legend">
             <span><i class="dot added" /> 新增错题</span>
-            <span><i class="dot attempts" /> 作答次数</span>
-            <span><i class="dot acc" /> 正确率</span>
+            <span><i class="dot attempts" /> 攻克掌握</span>
           </div>
           <div class="chart">
             <div v-for="(bucket, index) in trend" :key="index" class="chart-col">
               <div class="bars">
-                <div class="bar added" :style="{ height: barHeight(bucket.added) }" :title="`新增 ${bucket.added}`" />
-                <div class="bar attempts" :style="{ height: barHeight(bucket.attempts) }" :title="`作答 ${bucket.attempts}`" />
+                <div class="bar added" :style="{ height: barHeight(bucket.added) }" :title="`新增 ${bucket.added} 题`" />
+                <div class="bar attempts" :style="{ height: barHeight(bucket.mastered) }" :title="`攻克掌握 ${bucket.mastered} 题`" />
               </div>
               <div class="chart-label">{{ bucket.label }}</div>
-              <div class="chart-acc">{{ bucket.attempts ? percent(bucket.accuracy) : '—' }}</div>
+              <div class="chart-acc">{{ bucket.added || bucket.mastered ? `+${bucket.added}/${bucket.mastered}` : '—' }}</div>
             </div>
           </div>
         </div>
@@ -368,9 +365,9 @@ watch([() => range.value?.from, () => range.value?.to, () => ui.activeStudentId]
             <tr>
               <th>知识点</th>
               <th>错题数</th>
+              <th>待攻克</th>
               <th>已掌握</th>
               <th>掌握率</th>
-              <th>练习正确率</th>
               <th>累计做错</th>
             </tr>
           </thead>
@@ -378,12 +375,12 @@ watch([() => range.value?.from, () => range.value?.to, () => ui.activeStudentId]
             <tr v-for="row in knowledge.slice(0, 15)" :key="row.name">
               <td>{{ row.name }}</td>
               <td>{{ row.count }}</td>
+              <td :style="{ color: row.pending ? '#c02b31' : 'var(--text-3)' }">{{ row.pending }}</td>
               <td>{{ row.mastered }}</td>
               <td>
-                <div class="mini-track"><div class="mini-fill" :style="{ width: `${Math.round(accuracyOf(row) * 100)}%` }" /></div>
-                {{ percent(accuracyOf(row)) }}
+                <div class="mini-track"><div class="mini-fill" :style="{ width: `${Math.round(row.masteryRate * 100)}%` }" /></div>
+                {{ percent(row.masteryRate) }}
               </td>
-              <td>{{ row.accuracy ? percent(row.accuracy) : '—' }}</td>
               <td>{{ row.wrongCount }}</td>
             </tr>
           </tbody>
@@ -392,13 +389,13 @@ watch([() => range.value?.from, () => range.value?.to, () => ui.activeStudentId]
 
       <div class="stats-grid" style="margin-top: 16px">
         <div class="card card-pad">
-          <div class="section-title">重点攻坚（错题多且正确率低）</div>
-          <div v-if="!focus.length" class="hint" style="padding: 18px 0; text-align: center">数据还不够，先做一次练习。</div>
+          <div class="section-title">重点攻坚（待攻克多且掌握率低）</div>
+          <div v-if="!focus.length" class="hint" style="padding: 18px 0; text-align: center">当前范围内没有待攻克知识点。</div>
           <div v-else class="focus-list">
             <div v-for="row in focus" :key="row.name" class="focus-row">
               <span class="focus-name">{{ row.name }}</span>
-              <span class="badge badge-rose">{{ row.count }} 题</span>
-              <span class="hint">{{ row.accuracy ? `正确率 ${percent(row.accuracy)}` : '尚未练习' }}</span>
+              <span class="badge badge-rose">待攻克 {{ row.pending }} 题</span>
+              <span class="hint">掌握率 {{ percent(row.masteryRate) }} · 错 {{ row.wrongCount }} 次</span>
             </div>
           </div>
         </div>
@@ -410,7 +407,7 @@ watch([() => range.value?.from, () => range.value?.to, () => ui.activeStudentId]
               <tr>
                 <th>学员</th>
                 <th>错题</th>
-                <th>待复习</th>
+                <th>待攻克</th>
                 <th>掌握率</th>
               </tr>
             </thead>
@@ -418,7 +415,7 @@ watch([() => range.value?.from, () => range.value?.to, () => ui.activeStudentId]
               <tr v-for="row in studentRows" :key="String(row.studentId)">
                 <td>{{ row.name }}</td>
                 <td>{{ row.total }}</td>
-                <td>{{ row.due }}</td>
+                <td>{{ row.pending }}</td>
                 <td>{{ percent(accuracyOf({ count: row.total, mastered: row.mastered })) }}</td>
               </tr>
             </tbody>
