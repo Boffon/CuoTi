@@ -222,6 +222,10 @@ export interface PracticeSession {
   right_count?: number
   /** 导出格式或补充备注 */
   note?: string
+  /** 录入掌握情况后填写的教师评语 */
+  teacher_comment?: string
+  /** 基于本次掌握情况与教师评语生成的 AI 分析 */
+  ai_analysis?: string
 }
 
 export type AttemptResult = 'right' | 'partial' | 'wrong'
@@ -259,6 +263,25 @@ export interface AiSettings {
   extraHeaders?: Record<string, string>
 }
 
+/** 可保存的单个大模型 API 配置档案，便于在多个模型/服务商间一键切换 */
+export interface AiProfile {
+  id: string
+  name: string
+  config: AiSettings
+}
+
+/** 支持自定义的 AI 功能提示词标识 */
+export type AiPromptKey =
+  | 'questionLayout'
+  | 'answerLayout'
+  | 'recommendKnowledge'
+  | 'analyzeQuestion'
+  | 'statsReport'
+  | 'checkinAnalysis'
+
+/** 各 AI 功能的自定义提示词（缺省或空字符串时使用系统默认） */
+export type AiPrompts = Partial<Record<AiPromptKey, string>>
+
 /**
  * 卡片版式：每行 1 / 2 / 4 列。
  * 这里存的是「用户想要几列」，实际渲染列数由可用宽度决定（见 utils/layoutMode.ts），
@@ -268,6 +291,12 @@ export type LayoutCols = 1 | 2 | 4
 
 export interface AppSettings {
   ai: AiSettings
+  /** 多个大模型 API 配置档案；切换时同步更新上面的 ai 字段，保持全项目兼容 */
+  aiProfiles?: AiProfile[]
+  /** 当前启用的大模型配置档案 ID */
+  activeAiProfileId?: string
+  /** 各 AI 功能的自定义提示词 */
+  aiPrompts?: AiPrompts
   /** 上次选中的学员，启动时恢复 */
   activeStudentId?: number | null
   /** 列表版式偏好（错题本 / 学员页共用），本机记住，不参与同步 */

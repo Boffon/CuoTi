@@ -2,6 +2,7 @@ import katex from 'katex'
 import 'katex/contrib/mhchem'
 import type { AiSettings, AnswerBlock, ContentDoc, ContentNode } from '../types'
 import { chat, type ChatMessage } from './ai'
+import { getPrompt } from './prompts'
 import { loadImage } from './image'
 import { normalizeRecognizedDoc } from './reflow'
 import { normalizeLineSpacing, normalizeTextBlock } from './text'
@@ -32,42 +33,31 @@ export interface LayoutResult {
   unresolved: number
 }
 
-const SYSTEM_PROMPT = [
-  '你是一名试卷排版转录员。唯一任务是把图片中的题目逐行原样转录成结构化 JSON。',
-  '禁止解答、改写、纠错、翻译、补充或推断图片中没有的内容。',
-  '只输出 JSON，不要输出 markdown 代码块、解释或任何前后缀。'
-].join('\n')
-
-const USER_PROMPT = [
-  '这是一道从试卷中裁剪出的题目。请严格按视觉行转录，输出：',
-  '{"blocks":[',
-  '  {"type":"line","runs":[{"type":"text","text":"10. 已知 "},{"type":"math","latex":"f(x)=x^2"}],"align":"left","indent":0,"size":"normal","gapBefore":0},',
-  '  {"type":"line","runs":[{"type":"text","text":"（A）1"}],"align":"left","indent":0,"size":"normal","gapBefore":0},',
-  '  {"type":"line","runs":[{"type":"text","text":"（B）2"}],"align":"left","indent":0,"size":"normal","gapBefore":0},',
-  '  {"type":"line","runs":[{"type":"text","text":"（C）3"}],"align":"left","indent":0,"size":"normal","gapBefore":0},',
-  '  {"type":"line","runs":[{"type":"text","text":"（D）4"}],"align":"left","indent":0,"size":"normal","gapBefore":0},',
-  '  {"type":"math","latex":"d=\\sqrt{1-S}","align":"center","gapBefore":1},',
-  '  {"type":"image","bbox":[0.2,0.5,0.45,0.3],"width":0.45,"align":"center","gapBefore":1}',
-  ']}',
-  '规则：',
-  '1. 同一句话因版面宽度折成两行时，合并为一个 line；只有另起段落、另起小问或另起选项时才新建 line。',
-  '2. 段落内的公式放在 runs 里，类型为 math；独立成行的公式用 type=math。',
-  '3. align 用 left/center/right；indent 用 0/1/2/3，表示行首缩进几个汉字宽；size 用 large/normal/small；gapBefore 用 0/1/2/3，表示本行前空几行。',
-  '4. 图形、坐标图、表格一律用 type=image：bbox 是相对整张裁剪图的归一化坐标 [x,y,w,h]，width 是图形相对裁剪图宽度（0~1），不要用文字描述图形。',
-  '5. LaTeX 不要带 $、\\( \\)、\\[ \\] 定界符；化学方程式用 \\ce{}。',
-  '6. 保留原文标点、题号和选项顺序；看不清的字符写成 □，不要猜测。',
-  '7. 除选择题选项行外，全文不要输出空格字符：汉字、数字、字母、公式、标点之间一律不加空格（写成「第3题」「共12人」「2kg」）。',
-  '8. 选择题的每个选项必须单独一个 line，且以「（A）」「（B）」「（C）」「（D）」开头；即使原卷把选项排成两列或挤在一行，也按 A/B/C/D 逐行输出，绝不要把两个以上选项放在同一行。选项文字本身的空格要保留（英文单词之间、数字与单位之间），但不要用连续空格做版面对齐。'
-].join('\n')
+/** 把提示词按首个空行拆为 system 与 user；用户写成单段时则整段作为 user 指令 */
+function splitLayoutPrompt(prompt: string, fallbackSystem: string): { system: string; user: string } {
+  const normalized = prompt.replace(/\r\n/g, '\n').trim()
+  const idx = normalized.indexOf('\n\n')
+  if (idx > 0) {
+    return {
+      system: normalized.slice(0, idx).trim(),
+      user: normalized.slice(idx + 2).trim()
+    }
+  }
+  return { system: fallbackSystem, user: normalized }
+}
 
 /** 调用视觉模型识别一道题，并转换成带版式信息的结构化内容 */
 export async function recognizeQuestionLayout(config: AiSettings, imageDataUrl: string): Promise<LayoutResult> {
+  const { system, user } = splitLayoutPrompt(
+    getPrompt('questionLayout'),
+    '你是一名试卷排版转录员，只输出结构化 JSON。'
+  )
   const messages: ChatMessage[] = [
-    { role: 'system', content: SYSTEM_PROMPT },
+    { role: 'system', content: system },
     {
       role: 'user',
       content: [
-        { type: 'text', text: USER_PROMPT },
+        { type: 'text', text: user },
         { type: 'image_url', image_url: { url: imageDataUrl } }
       ]
     }
@@ -104,37 +94,18 @@ export interface AnswerLayoutResult {
   warnings: string[]
 }
 
-const ANSWER_SYSTEM_PROMPT = [
-  '你是一名试卷参考答案排版转录员。唯一任务是把图片中的答案逐行原样转录成结构化 JSON。',
-  '禁止解答、改写、纠错、补充或推断图片中没有的内容。',
-  '只输出 JSON，不要输出 markdown 代码块、解释或任何前后缀。'
-].join('\n')
-
-const ANSWER_USER_PROMPT = [
-  '这是一张从试卷中裁剪出的参考答案图片。请严格按视觉行转录，输出：',
-  '{"blocks":[',
-  '  {"type":"line","runs":[{"type":"text","text":"解：对小球受力分析，如图所示。"}],"align":"left"},',
-  '  {"type":"image","bbox":[0.18,0.42,0.42,0.24],"width":0.42,"align":"center"},',
-  '  {"type":"line","runs":[{"type":"text","text":"由牛顿第二定律得 "},{"type":"math","latex":"F-mg=ma"}],"align":"left"}',
-  ']}',
-  '规则：',
-  '1. 只转录答案本身，不要输出「答案：」「解析：」等标签，也不要解释。',
-  '2. 同一句话因版面宽度折成两行时合并为一个 line；另起步骤、另起小问时才新建 line，并保留题号、小问标号与原文标点。',
-  '3. 段落内的公式放在 runs 里，类型为 math；独立成行的公式用 type=math。',
-  '4. 图形、受力图、坐标图、表格一律用 type=image：bbox 是相对整张裁剪图的归一化坐标 [x,y,w,h]，width 是图形相对裁剪图宽度（0~1），不要用文字描述图形。',
-  '5. LaTeX 不要带 $、\\( \\)、\\[ \\] 定界符；化学方程式用 \\ce{}。',
-  '6. 看不清的字符写成 □，不要猜测。',
-  '7. 除选择题选项行外，全文不要输出空格字符（写成「第3步」「共12次」「5N」）；选项行保留选项文字本身的空格。'
-].join('\n')
-
 /** 识别参考答案：文字行 + 图片块（图片只保留坐标，渲染时从原图裁剪） */
 export async function recognizeAnswerLayout(config: AiSettings, imageDataUrl: string): Promise<AnswerLayoutResult> {
+  const { system, user } = splitLayoutPrompt(
+    getPrompt('answerLayout'),
+    '你是一名试卷参考答案排版转录员，只输出结构化 JSON。'
+  )
   const messages: ChatMessage[] = [
-    { role: 'system', content: ANSWER_SYSTEM_PROMPT },
+    { role: 'system', content: system },
     {
       role: 'user',
       content: [
-        { type: 'text', text: ANSWER_USER_PROMPT },
+        { type: 'text', text: user },
         { type: 'image_url', image_url: { url: imageDataUrl } }
       ]
     }

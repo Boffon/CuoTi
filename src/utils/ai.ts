@@ -1,4 +1,6 @@
+import { invoke, isTauri } from '@tauri-apps/api/core'
 import type { AiSettings } from '../types'
+import { getPrompt } from './prompts'
 import { normalizeNumberedList } from './text'
 
 export type ChatContentPart =
@@ -44,11 +46,114 @@ export const PROVIDER_PRESETS: Record<
   }
 }
 
+interface AiHttpResult {
+  status: number
+  body: string
+}
+
+function isLocalHostname(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  if (host === 'localhost' || host === '::1' || host === '0.0.0.0' || host.endsWith('.localhost') || host.endsWith('.local')) {
+    return true
+  }
+  return /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host)
+}
+
+/**
+ * 规范化 Base URL（兼容本地模型常见填法）：
+ * - 漏写协议头的本地地址（localhost:11434 / 127.0.0.1:1234）自动补 http://
+ * - 误粘了完整端点（.../chat/completions 或 .../models）自动裁掉后缀
+ * - 本地地址未写路径（如 http://localhost:11434）自动补 /v1
+ */
+export function normalizeAiBaseUrl(raw: string): string {
+  let text = raw.trim()
+  if (!text) return ''
+  if (!/^https?:\/\//i.test(text)) {
+    const looksLocal = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.0\.0\.0|\[::1\])/i.test(text)
+    text = `${looksLocal ? 'http' : 'https'}://${text}`
+  }
+  text = text.replace(/\/+$/, '')
+  text = text.replace(/\/chat\/completions$/i, '').replace(/\/models$/i, '')
+  try {
+    const parsed = new URL(text)
+    if (isLocalHostname(parsed.hostname) && (parsed.pathname === '' || parsed.pathname === '/')) {
+      return `${parsed.origin}/v1`
+    }
+  } catch {
+    /* 交给后续请求校验 */
+  }
+  return text.replace(/\/+$/, '')
+}
+
+/**
+ * 统一 AI HTTP 通道：
+ * - 桌面端（Tauri）走 Rust `ai_request`：绕过 WebView 的 CORS 限制，且本机/局域网地址自动绕过系统代理
+ * - 浏览器开发模式回退为 fetch
+ */
+async function requestAiHttp(input: {
+  method: 'GET' | 'POST'
+  url: string
+  headers: Record<string, string>
+  body?: string
+  timeoutMs: number
+}): Promise<AiHttpResult> {
+  if (isTauri()) {
+    try {
+      const reply = await invoke<{ status: number; body: string; elapsedMs: number }>('ai_request', {
+        request: {
+          method: input.method,
+          url: input.url,
+          headers: Object.entries(input.headers),
+          body: input.body ?? null,
+          timeoutMs: input.timeoutMs
+        }
+      })
+      return { status: reply.status, body: reply.body }
+    } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error)
+      const sep = raw.indexOf('|')
+      const code = sep > 0 ? raw.slice(0, sep) : ''
+      const detail = sep > 0 ? raw.slice(sep + 1) : raw
+      if (code === 'timeout') {
+        throw new Error(`AI 接口响应超时（${Math.round(input.timeoutMs / 1000)} 秒），本地模型首次加载或识图较慢时可在设置里调大超时`)
+      }
+      if (code === 'connect') {
+        throw new Error(
+          `${detail || '无法连接 AI 接口'}：请确认模型服务已启动、端口正确（如 Ollama 默认 11434，LM Studio 默认 1234）`
+        )
+      }
+      throw new Error(detail || '无法连接 AI 接口')
+    }
+  }
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), input.timeoutMs)
+  try {
+    const response = await fetch(input.url, {
+      method: input.method,
+      headers: input.headers,
+      body: input.body,
+      signal: controller.signal
+    })
+    return { status: response.status, body: await response.text() }
+  } catch (error) {
+    if ((error as Error).name === 'AbortError') {
+      throw new Error(`AI 接口响应超时（${Math.round(input.timeoutMs / 1000)} 秒），请稍后重试`)
+    }
+    if ((error as Error).message.includes('Failed to fetch')) {
+      throw new Error('无法连接 AI 接口：可能是服务未启动、地址错误或浏览器跨域限制（桌面版会自动绕过跨域与代理）')
+    }
+    throw error
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /** 通用对话请求，content 支持纯文本或 OpenAI 多模态数组（文字 + 图片） */
 export async function chat(config: AiSettings, messages: ChatMessage[], options: ChatOptions = {}): Promise<string> {
-  if (!config.apiKey) throw new Error('尚未配置 API 密钥，请先在「设置」中填写 AI 接口信息')
-  if (!config.baseUrl.trim()) throw new Error('尚未填写接口地址（Base URL），请在「设置 → AI 辅助接口」补充')
-  const baseUrl = config.baseUrl.replace(/\/+$/, '')
+  const baseUrl = normalizeAiBaseUrl(config.baseUrl)
+  if (!baseUrl) throw new Error('尚未填写接口地址（Base URL），请在「设置 → AI 辅助接口」补充')
+  const apiKey = (config.apiKey ?? '').trim()
   const timeoutMs = options.timeoutMs ?? config.timeoutMs ?? 45000
   const maxTokens = options.maxTokens ?? config.maxTokens ?? 1024
   const usesVision = messages.some(
@@ -63,67 +168,77 @@ export async function chat(config: AiSettings, messages: ChatMessage[], options:
         : '没有填写对话模型：请在「设置 → AI 辅助接口」填写「模型」。只填视觉模型也能识别题目，但知识点推荐、题目理解、学情报告必须有这里的文本模型'
     )
   }
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
-  try {
-    const response = await fetch(`${baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${config.apiKey}`,
-        ...(config.extraHeaders ?? {})
-      },
-      body: JSON.stringify({
-        model: modelName,
-        messages,
-        temperature: options.temperature ?? config.temperature,
-        max_tokens: maxTokens,
-        stream: false
-      }),
-      signal: controller.signal
-    })
-    if (!response.ok) {
-      const detail = await response.text().catch(() => '')
-      if (response.status === 401) throw new Error('API 密钥无效（401），请检查密钥是否正确')
-      if (response.status === 429) throw new Error('调用频率或额度受限（429），请稍后再试')
-      // 模型 ID 写错/不存在时，别被下面「不支持图片输入」的分支误判成视觉能力问题
-      const modelTrouble =
-        (response.status === 400 || response.status === 404 || response.status === 422) &&
-        /model/i.test(detail) &&
-        /(not\s*(?:exist|found|supported)|does\s+not\s+exist|invalid|unknown|no\s+such)/i.test(detail)
-      if (modelTrouble) {
-        throw new Error(
-          `模型不可用（${response.status}）：请检查模型 ID 是否写全，例如硅基流动要填 deepseek-ai/DeepSeek-OCR 这类完整名称。${detail.slice(0, 120)}`
-        )
-      }
-      if (usesVision && (response.status === 400 || response.status === 415 || response.status === 422)) {
-        throw new Error(
-          `当前模型可能不支持图片输入（${response.status}），请在「设置」中填写支持识图的视觉模型。${detail.slice(0, 120)}`
-        )
-      }
-      throw new Error(`AI 接口返回 ${response.status}：${detail.slice(0, 160)}`)
+
+  const response = await requestAiHttp({
+    method: 'POST',
+    url: `${baseUrl}/chat/completions`,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+      ...(config.extraHeaders ?? {})
+    },
+    body: JSON.stringify({
+      model: modelName,
+      messages,
+      temperature: options.temperature ?? config.temperature,
+      max_tokens: maxTokens,
+      stream: false
+    }),
+    timeoutMs
+  })
+
+  if (response.status < 200 || response.status >= 300) {
+    const detail = response.body || ''
+    if (response.status === 401) {
+      throw new Error(
+        apiKey
+          ? 'API 密钥无效（401），请检查密钥是否正确'
+          : '当前接口需要 API 密钥（401），请在「设置」中填写密钥'
+      )
     }
-    const data = await response.json()
-    const raw = data?.choices?.[0]?.message?.content
-    const content =
-      typeof raw === 'string'
-        ? raw
-        : Array.isArray(raw)
-          ? raw.map((part: any) => (typeof part === 'string' ? part : part?.text ?? '')).join('')
-          : ''
-    if (!content.trim()) throw new Error('AI 接口未返回内容')
-    return content.trim()
-  } catch (error) {
-    if ((error as Error).name === 'AbortError') {
-      throw new Error(`AI 接口响应超时（${Math.round(timeoutMs / 1000)} 秒），请稍后重试`)
+    if (response.status === 429) throw new Error('调用频率或额度受限（429），请稍后再试')
+    // 模型 ID 写错/不存在时，别被下面「不支持图片输入」的分支误判成视觉能力问题
+    const modelTrouble =
+      (response.status === 400 || response.status === 404 || response.status === 422) &&
+      /model/i.test(detail) &&
+      /(not\s*(?:exist|found|supported)|does\s+not\s+exist|invalid|unknown|no\s+such)/i.test(detail)
+    if (modelTrouble) {
+      throw new Error(
+        `模型不可用（${response.status}）：请检查模型名是否与服务端一致，可先点「拉取列表」查看可用模型。${detail.slice(0, 120)}`
+      )
     }
-    if ((error as Error).message.includes('Failed to fetch')) {
-      throw new Error('无法连接 AI 接口：可能是网络不可达或浏览器跨域限制。桌面版（Tauri）中调用不受此限制')
+    if (response.status === 404) {
+      throw new Error(`接口路径不存在（404）：请检查 Base URL 是否以 /v1 结尾（当前请求：${baseUrl}/chat/completions）`)
     }
-    throw error
-  } finally {
-    clearTimeout(timer)
+    if (usesVision && (response.status === 400 || response.status === 415 || response.status === 422)) {
+      throw new Error(
+        `当前模型可能不支持图片输入（${response.status}），请在「设置」中填写支持识图的视觉模型。${detail.slice(0, 120)}`
+      )
+    }
+    throw new Error(`AI 接口返回 ${response.status}：${detail.slice(0, 160)}`)
   }
+
+  let data: any
+  try {
+    data = JSON.parse(response.body)
+  } catch {
+    throw new Error(`AI 接口返回的不是合法 JSON：${response.body.slice(0, 120)}`)
+  }
+  const msg = data?.choices?.[0]?.message
+  const raw = msg?.content
+  let content =
+    typeof raw === 'string'
+      ? raw
+      : Array.isArray(raw)
+        ? raw.map((part: any) => (typeof part === 'string' ? part : part?.text ?? '')).join('')
+        : ''
+  // 兼容推理模型（DeepSeek-R1 / QwQ / Qwen3 等）的 <think> 标签或 reasoning_content 兜底
+  const cleaned = content.replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
+  if (cleaned) return cleaned
+  if (content.trim()) return content.trim()
+  const reasoning = typeof msg?.reasoning_content === 'string' ? msg.reasoning_content.trim() : typeof msg?.reasoning === 'string' ? msg.reasoning.trim() : ''
+  if (reasoning) return reasoning
+  throw new Error('AI 接口未返回内容')
 }
 
 function stripFence(text: string): string {
@@ -152,8 +267,7 @@ export async function recommendKnowledge(
     [
       {
         role: 'system',
-        content:
-          '你是一位中小学教研专家。请依据题目内容推荐 2-4 个最贴切的知识点。优先使用候选知识点列表中的名称；若确实没有合适的，可补充简洁的新知识点名称（不超过 10 个字）。只返回 JSON 数组，例如 ["牛顿第二定律","受力分析"]，不要任何解释。'
+        content: getPrompt('recommendKnowledge')
       },
       {
         role: 'user',
@@ -193,15 +307,7 @@ export async function analyzeQuestion(config: AiSettings, question: { text: stri
     [
       {
         role: 'system',
-        content: [
-          '你是一位中小学教研专家。请用简洁中文分析这道题，分三点作答：',
-          '（1）考查的核心知识点；',
-          '（2）涉及的情境/物理模型或应用场景；',
-          '（3）解题的关键思路。',
-          '编号必须写成完整的全角括号「（1）（2）（3）」，左右括号都要有，不要写成 1）或 (1 这种缺一半括号的形式，也不要用其他编号样式。',
-          '数学公式用 LaTeX：行内用 $...$ 包裹，不要写裸命令。',
-          '总字数控制在 250 字以内，不要复述题目原文。'
-        ].join('\n')
+        content: getPrompt('analyzeQuestion')
       },
       { role: 'user', content: questionPrompt(question.subject, question.grade, question.text, question.answer) }
     ],
@@ -210,45 +316,61 @@ export async function analyzeQuestion(config: AiSettings, question: { text: stri
   return normalizeNumberedList(stripFence(content))
 }
 
-/** 测试 AI 接口连通性 */
+/** 测试 AI 接口连通性（maxTokens 留足余量，兼容本地推理模型） */
 export async function testConnection(config: AiSettings): Promise<string> {
-  return await chat(config, [{ role: 'user', content: '请回复“连接成功”四个字。' }], { maxTokens: 64 })
+  return await chat(config, [{ role: 'user', content: '请回复“连接成功”四个字。' }], { maxTokens: 256 })
 }
 
 /**
  * 拉取服务商的模型列表（OpenAI 兼容的 GET /models）。
- * 硅基流动有上百个模型 ID，手填容易出错，这里直接读回来给下拉框。
+ * 硅基流动或本地 Ollama / LM Studio 都可直接读回模型名供下拉选择。
  */
 export async function listModels(
   config: AiSettings
 ): Promise<{ id: string; label: string; vision: boolean }[]> {
-  if (!config.apiKey) throw new Error('请先填写 API 密钥')
-  const baseUrl = config.baseUrl.replace(/\/+$/, '')
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 20000)
-  try {
-    const response = await fetch(`${baseUrl}/models`, {
-      headers: { Authorization: `Bearer ${config.apiKey}`, ...(config.extraHeaders ?? {}) },
-      signal: controller.signal
-    })
-    if (!response.ok) {
-      if (response.status === 401) throw new Error('API 密钥无效（401）')
-      throw new Error(`拉取模型列表失败：${response.status}`)
+  const baseUrl = normalizeAiBaseUrl(config.baseUrl)
+  if (!baseUrl) throw new Error('请先填写接口地址（Base URL）')
+  const apiKey = (config.apiKey ?? '').trim()
+  const response = await requestAiHttp({
+    method: 'GET',
+    url: `${baseUrl}/models`,
+    headers: {
+      ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+      ...(config.extraHeaders ?? {})
+    },
+    timeoutMs: 20000
+  })
+  if (response.status < 200 || response.status >= 300) {
+    if (response.status === 401) {
+      throw new Error(apiKey ? 'API 密钥无效（401）' : '当前接口需要 API 密钥（401），请先填写密钥')
     }
-    const data = await response.json()
-    const rows: any[] = Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : []
-    return rows
-      .map((row) => {
-        const id = String(row?.id ?? '').trim()
-        return { id, label: id, vision: /vl|vision|omni|gpt-4o|multimodal/i.test(id) }
-      })
-      .filter((row) => row.id)
-      .sort((a, b) => a.id.localeCompare(b.id))
-  } catch (error) {
-    if ((error as Error).name === 'AbortError') throw new Error('拉取模型列表超时')
-    if ((error as Error).message.includes('Failed to fetch')) throw new Error('无法连接接口，请检查 Base URL 与网络')
-    throw error
-  } finally {
-    clearTimeout(timer)
+    if (response.status === 404) {
+      throw new Error(`拉取模型列表失败（404）：请检查 Base URL 是否以 /v1 结尾（当前请求：${baseUrl}/models）`)
+    }
+    throw new Error(`拉取模型列表失败：${response.status}`)
   }
+  let data: any
+  try {
+    data = JSON.parse(response.body)
+  } catch {
+    throw new Error(`模型列表返回的不是合法 JSON：${response.body.slice(0, 120)}`)
+  }
+  const rows: any[] = Array.isArray(data?.data)
+    ? data.data
+    : Array.isArray(data?.models)
+      ? data.models
+      : Array.isArray(data)
+        ? data
+        : []
+  return rows
+    .map((row) => {
+      const id = String(row?.id ?? row?.name ?? '').trim()
+      return {
+        id,
+        label: id,
+        vision: /vl|vision|omni|gpt-4o|multimodal|llava|minicpm-v|gemma3|internvl|pixtral/i.test(id)
+      }
+    })
+    .filter((row) => row.id)
+    .sort((a, b) => a.id.localeCompare(b.id))
 }

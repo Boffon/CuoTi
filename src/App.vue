@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { BarChart3, Check, ChevronDown, CloudUpload, FileDown, FilePlus2, Library, Loader2, Scissors, Settings, Users } from 'lucide-vue-next'
+import { BarChart3, Check, ChevronDown, CloudUpload, FileDown, FilePlus2, Library, Loader2, Scissors, Settings, Sparkles, Users } from 'lucide-vue-next'
 import { isTauri } from '@tauri-apps/api/core'
 import ToastHost from './components/ToastHost.vue'
 import StudentsView from './views/StudentsView.vue'
@@ -12,10 +12,12 @@ import ExportView from './views/ExportView.vue'
 import SettingsView from './views/SettingsView.vue'
 import {
   initStore,
+  normalizeAiProfiles,
   PENDING_ANSWER_FLAG,
   runWebdavSync,
   setActiveStudent,
   state,
+  switchAiProfile,
   syncState,
   ui,
   webdavConfigured,
@@ -54,6 +56,21 @@ const activeStudent = computed(() => state.students.find((s) => s.id === ui.acti
 /** 侧栏学员卡的下拉：可直接切换当前学员，不必绕到学员页 */
 const studentMenuOpen = ref(false)
 const selectableStudents = computed(() => state.students.filter((s) => !s.archived))
+
+/** 顶栏 AI 模型快捷切换器：配置了多个模型档案时可直接一键切换 */
+const aiMenuOpen = ref(false)
+const aiProfiles = computed(() => normalizeAiProfiles(state.settings).aiProfiles)
+const activeAiProfile = computed(() => {
+  const { aiProfiles: list, activeAiProfileId } = normalizeAiProfiles(state.settings)
+  return list.find((item) => item.id === activeAiProfileId) ?? list[0]
+})
+
+async function pickAiProfile(id: string) {
+  aiMenuOpen.value = false
+  if (id === activeAiProfile.value?.id) return
+  const picked = await switchAiProfile(id)
+  if (picked) toast(`已切换 AI 模型：「${picked.name}」`, 'success', 2200)
+}
 
 function pickStudent(student: Student) {
   studentMenuOpen.value = false
@@ -244,6 +261,37 @@ onMounted(async () => {
           <div class="topbar-sub">{{ topbar.subtitle }}</div>
         </div>
         <div class="topbar-actions">
+          <div v-if="aiProfiles.length > 1 && activeAiProfile" class="ai-switcher">
+            <button
+              class="btn btn-ghost btn-sm ai-switcher-btn"
+              :title="`当前 AI 模型：${activeAiProfile.name}（点击快速切换）`"
+              @click="aiMenuOpen = !aiMenuOpen"
+            >
+              <Sparkles :size="13" style="color: var(--accent)" />
+              <span class="ai-switcher-name">{{ activeAiProfile.name }}</span>
+              <ChevronDown :size="12" />
+            </button>
+            <template v-if="aiMenuOpen">
+              <div class="student-menu-mask" @click="aiMenuOpen = false" />
+              <div class="ai-menu">
+                <div class="student-menu-title">切换 AI 模型</div>
+                <button
+                  v-for="p in aiProfiles"
+                  :key="p.id"
+                  class="student-menu-item"
+                  :class="{ active: p.id === activeAiProfile.id }"
+                  @click="pickAiProfile(p.id)"
+                >
+                  <div style="flex: 1; min-width: 0">
+                    <div class="student-menu-name">{{ p.name }}</div>
+                    <div class="ai-menu-sub">{{ p.config.model || p.config.visionModel || p.config.baseUrl || '未填模型' }}</div>
+                  </div>
+                  <Check v-if="p.id === activeAiProfile.id" :size="12" style="flex-shrink: 0" />
+                </button>
+                <button class="student-menu-foot" @click="aiMenuOpen = false; go('settings')">管理模型配置…</button>
+              </div>
+            </template>
+          </div>
           <button
             v-if="canSync"
             class="btn btn-ghost btn-sm"
@@ -445,5 +493,38 @@ onMounted(async () => {
   font-size: 10.5px;
   color: var(--text-3);
   flex-shrink: 0;
+}
+.ai-switcher {
+  position: relative;
+}
+.ai-switcher-btn {
+  max-width: 190px;
+}
+.ai-switcher-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ai-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  width: 240px;
+  z-index: 71;
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14);
+  padding: 5px;
+  max-height: 320px;
+  overflow: auto;
+}
+.ai-menu-sub {
+  font-size: 10.5px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-top: 1px;
 }
 </style>

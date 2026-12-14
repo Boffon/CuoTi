@@ -1,46 +1,73 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import {
+  Check,
   CircleAlert,
   CircleCheck,
   CloudUpload,
+  Copy,
   Database,
   Eye,
   EyeOff,
   FolderOpen,
   Loader2,
+  MessageSquareCode,
   PlugZap,
+  Plus,
   RefreshCw,
   Save,
   ShieldAlert,
+  Sliders,
   Sparkles,
   Trash2
 } from 'lucide-vue-next'
 import { isTauri } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 import AppModal from '../components/AppModal.vue'
+import AiPromptsPanel from '../components/AiPromptsPanel.vue'
 import {
+  defaultProfileName,
+  defaultSettings,
   defaultWebdav,
+  deleteAiProfile,
+  newProfileId,
+  normalizeAiProfiles,
   reloadStore,
   runWebdavSync,
-  saveSettings,
   saveWebdavConfig,
   state,
+  switchAiProfile,
   syncState,
   testWebdavNow,
   ui,
+  upsertAiProfile,
   validateWebdavConfig
 } from '../store'
 import { db } from '../db'
 import { PROVIDER_PRESETS, listModels, testConnection } from '../utils/ai'
+import { PROMPT_ITEMS, isPromptCustomized } from '../utils/prompts'
 import { disposeAllSources } from '../utils/source'
 import { changeDataDir, getStorageState, openDataDir } from '../utils/storage'
 import { checkRemotePath, checkWebdavUrl, DEFAULT_REMOTE_PATH, SYNC_TIMEOUT_OPTIONS } from '../utils/webdav'
 import { SYNC_STORE_LABELS } from '../utils/sync/types'
 import { toast } from '../composables/toast'
+import type { AiProfile } from '../types'
 
 const desktop = isTauri()
+const settingsTab = ref<'general' | 'prompts'>('general')
+
+const customizedPromptCount = computed(
+  () => PROMPT_ITEMS.filter((item) => isPromptCustomized(item.key, state.settings.aiPrompts)).length
+)
+
+/** 多模型配置档案列表与当前编辑态 */
+const aiProfiles = computed(() => normalizeAiProfiles(state.settings).aiProfiles)
+const activeProfileId = computed(() => normalizeAiProfiles(state.settings).activeAiProfileId)
+const editingProfileId = ref(activeProfileId.value)
+const profileName = ref('')
 const ai = reactive({ ...state.settings.ai })
+const modelOptions = ref<{ id: string; label: string; vision: boolean }[]>([])
+const loadingModels = ref(false)
 const showKey = ref(false)
 const saving = ref(false)
 const testing = ref(false)
@@ -48,6 +75,70 @@ const dataDir = ref('')
 const pendingDir = ref('')
 const applyingDir = ref(false)
 const confirmClear = ref(false)
+
+function loadProfileIntoForm(profile: AiProfile) {
+  editingProfileId.value = profile.id
+  profileName.value = profile.name
+  Object.assign(ai, { ...defaultSettings.ai, ...profile.config })
+  modelOptions.value = []
+}
+
+watch(
+  activeProfileId,
+  (id) => {
+    const found = aiProfiles.value.find((item) => item.id === id)
+    if (found) loadProfileIntoForm(found)
+  },
+  { immediate: true }
+)
+
+async function pickProfile(profile: AiProfile) {
+  if (profile.id === activeProfileId.value && editingProfileId.value === profile.id) return
+  await switchAiProfile(profile.id)
+  loadProfileIntoForm(profile)
+  toast(`已切换到模型配置「${profile.name}」`, 'success', 2400)
+}
+
+function startNewProfile() {
+  const fresh: AiProfile = {
+    id: newProfileId(),
+    name: `模型配置 ${aiProfiles.value.length + 1}`,
+    config: {
+      ...defaultSettings.ai,
+      provider: 'custom',
+      baseUrl: '',
+      model: '',
+      visionModel: '',
+      apiKey: ''
+    }
+  }
+  loadProfileIntoForm(fresh)
+  toast('已新建空白配置，填好后点击「保存并启用」即可加入列表', 'info', 3000)
+}
+
+async function duplicateCurrentProfile() {
+  const copy: AiProfile = {
+    id: newProfileId(),
+    name: `${profileName.value.trim() || defaultProfileName(ai)}（副本）`,
+    config: { ...ai }
+  }
+  const saved = await upsertAiProfile(copy, true)
+  loadProfileIntoForm(saved)
+  toast(`已复制并切换到「${saved.name}」`, 'success', 2600)
+}
+
+async function removeProfile(profile: AiProfile) {
+  if (aiProfiles.value.length <= 1) {
+    toast('至少保留一个模型配置', 'warning', 2400)
+    return
+  }
+  const ok = await deleteAiProfile(profile.id)
+  if (ok) {
+    const current = aiProfiles.value.find((item) => item.id === activeProfileId.value) ?? aiProfiles.value[0]
+    if (current) loadProfileIntoForm(current)
+    toast(`已删除模型配置「${profile.name}」`, 'success', 2600)
+  }
+}
 
 /** WebDAV 同步表单；保存前不写库，避免边输边写 */
 const dav = reactive({ ...defaultWebdav(), ...(state.settings.webdav ?? {}) })
@@ -131,10 +222,23 @@ const providerOptions: { key: 'deepseek' | 'qwen' | 'siliconflow' | 'custom'; la
   { key: 'custom', label: '自定义' }
 ]
 
-const providerHint = computed(() => (ai.provider === 'custom' ? '任何 OpenAI 兼容接口都可以，填完整的 /v1 结尾地址。' : PROVIDER_PRESETS[ai.provider].hint))
+const providerHint = computed(() =>
+  ai.provider === 'custom'
+    ? '支持任何 OpenAI 兼容接口（含本机 Ollama / LM Studio / vLLM）；桌面端自动绕过跨域与系统代理直连本地模型。'
+    : PROVIDER_PRESETS[ai.provider].hint
+)
 
-const modelOptions = ref<{ id: string; label: string; vision: boolean }[]>([])
-const loadingModels = ref(false)
+const localUrlPresets = [
+  { label: 'Ollama (11434)', url: 'http://127.0.0.1:11434/v1' },
+  { label: 'LM Studio (1234)', url: 'http://127.0.0.1:1234/v1' },
+  { label: 'vLLM / 通用 (8000)', url: 'http://127.0.0.1:8000/v1' }
+]
+
+function applyLocalPreset(url: string) {
+  ai.provider = 'custom'
+  ai.baseUrl = url
+  modelOptions.value = []
+}
 
 function onProviderChange() {
   if (ai.provider === 'custom') return
@@ -145,10 +249,10 @@ function onProviderChange() {
   modelOptions.value = []
 }
 
-/** 拉取模型列表，解决硅基流动「模型 ID 记不住」的问题 */
+/** 拉取模型列表（支持本地无密钥服务与在线服务商） */
 async function fetchModels() {
-  if (!ai.apiKey.trim()) {
-    toast('请先填写 API 密钥', 'warning')
+  if (!ai.baseUrl.trim()) {
+    toast('请先填写接口地址（Base URL）', 'warning')
     return
   }
   loadingModels.value = true
@@ -179,8 +283,16 @@ function onTimeoutInput(event: Event) {
 async function saveAll() {
   saving.value = true
   try {
-    await saveSettings({ ai: { ...ai } })
-    toast('设置已保存到本地', 'success')
+    const saved = await upsertAiProfile(
+      {
+        id: editingProfileId.value || newProfileId(),
+        name: profileName.value.trim() || defaultProfileName(ai),
+        config: { ...ai }
+      },
+      true
+    )
+    loadProfileIntoForm(saved)
+    toast(`模型配置「${saved.name}」已保存并设为当前使用`, 'success', 2800)
   } catch (error) {
     toast('保存失败：' + ((error as Error).message || '未知错误'), 'error')
   } finally {
@@ -189,8 +301,8 @@ async function saveAll() {
 }
 
 async function runTest() {
-  if (!ai.apiKey.trim()) {
-    toast('请先填写 API 密钥', 'warning')
+  if (!ai.baseUrl.trim()) {
+    toast('请先填写接口地址（Base URL）', 'warning')
     return
   }
   testing.value = true
@@ -278,14 +390,102 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="view">
-    <div class="workspace settings-page">
+  <div class="view settings-view">
+    <div class="settings-subnav">
+      <button
+        type="button"
+        class="subnav-tab"
+        :class="{ active: settingsTab === 'general' }"
+        @click="settingsTab = 'general'"
+      >
+        <Sliders :size="14" />
+        <span>模型与同步配置</span>
+        <span v-if="aiProfiles.length > 1" class="subnav-badge">{{ aiProfiles.length }} 个模型</span>
+      </button>
+      <button
+        type="button"
+        class="subnav-tab"
+        :class="{ active: settingsTab === 'prompts' }"
+        @click="settingsTab = 'prompts'"
+      >
+        <MessageSquareCode :size="14" />
+        <span>AI 提示词配置</span>
+        <span v-if="customizedPromptCount" class="subnav-badge">{{ customizedPromptCount }} 已自定义</span>
+      </button>
+      <div class="toolbar-spacer" />
+      <span class="hint">可保存多个大模型配置随时切换，也可自定义每个 AI 功能的提示词</span>
+    </div>
+
+    <AiPromptsPanel v-if="settingsTab === 'prompts'" />
+
+    <div v-else class="workspace settings-page">
       <div class="settings-grid">
         <div>
           <div class="card card-pad" style="margin-bottom: 16px">
-            <div class="section-title"><Sparkles :size="16" style="color: var(--accent)" /> AI 辅助接口</div>
-            <div class="hint" style="margin-bottom: 14px">
-              用于「答案生成」「知识点推荐」「题目理解」以及题目图片的结构化识别。接口采用 OpenAI 兼容格式，密钥只保存在本机数据库中。
+            <div class="section-title" style="justify-content: space-between; width: 100%">
+              <span style="display: inline-flex; align-items: center; gap: 6px">
+                <Sparkles :size="16" style="color: var(--accent)" /> AI 模型配置档案
+              </span>
+              <div style="display: flex; gap: 6px">
+                <button type="button" class="btn btn-sm" @click="startNewProfile">
+                  <Plus :size="13" /> 新建配置
+                </button>
+                <button type="button" class="btn btn-ghost btn-sm" title="复制当前配置为新档案" @click="duplicateCurrentProfile">
+                  <Copy :size="12" /> 复制
+                </button>
+              </div>
+            </div>
+            <div class="hint" style="margin-bottom: 10px">
+              可保存多个云端或本地模型配置（各记各的密钥与地址），点击卡片即可一键切换，不用重复输入 API Key。
+            </div>
+
+            <div class="profile-list">
+              <div
+                v-for="item in aiProfiles"
+                :key="item.id"
+                class="profile-chip"
+                :class="{ active: item.id === activeProfileId && editingProfileId === item.id }"
+                @click="pickProfile(item)"
+              >
+                <div class="profile-chip-main">
+                  <div class="profile-chip-name">
+                    <Check v-if="item.id === activeProfileId" :size="12" style="color: var(--accent); flex-shrink: 0" />
+                    <span>{{ item.name }}</span>
+                  </div>
+                  <div class="profile-chip-sub">
+                    {{ item.config.model || item.config.visionModel || item.config.baseUrl || '未填模型' }}
+                  </div>
+                </div>
+                <button
+                  v-if="aiProfiles.length > 1"
+                  type="button"
+                  class="profile-del"
+                  title="删除该配置"
+                  @click.stop="removeProfile(item)"
+                >
+                  <Trash2 :size="12" />
+                </button>
+              </div>
+              <div
+                v-if="!aiProfiles.some((item) => item.id === editingProfileId)"
+                class="profile-chip active is-draft"
+              >
+                <div class="profile-chip-main">
+                  <div class="profile-chip-name">{{ profileName.trim() || '新建配置（未保存）' }}</div>
+                  <div class="profile-chip-sub">点击下方「保存并启用」加入列表</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="divider" />
+
+            <div class="field">
+              <label class="label">配置名称</label>
+              <input
+                v-model="profileName"
+                class="input"
+                placeholder="例如：硅基流动 · 识图 / 本地 Ollama / DeepSeek 日常"
+              />
             </div>
 
             <div class="field">
@@ -306,7 +506,20 @@ onMounted(() => {
 
             <div class="field">
               <label class="label">接口地址 Base URL</label>
-              <input v-model="ai.baseUrl" class="input" placeholder="https://api.siliconflow.cn/v1" spellcheck="false" />
+              <input v-model="ai.baseUrl" class="input" placeholder="https://api.siliconflow.cn/v1 或 http://127.0.0.1:11434/v1" spellcheck="false" />
+              <div v-if="ai.provider === 'custom'" style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px">
+                <span class="hint">常用本地地址：</span>
+                <button
+                  v-for="item in localUrlPresets"
+                  :key="item.url"
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  style="height: 24px; padding: 0 8px; font-size: 11px"
+                  @click="applyLocalPreset(item.url)"
+                >
+                  {{ item.label }}
+                </button>
+              </div>
             </div>
 
             <div class="field">
@@ -370,13 +583,13 @@ onMounted(() => {
             </div>
 
             <div class="field">
-              <label class="label">API 密钥</label>
+              <label class="label">API 密钥（可选）</label>
               <div style="position: relative">
                 <input
                   v-model="ai.apiKey"
                   class="input"
                   :type="showKey ? 'text' : 'password'"
-                  placeholder="sk-…"
+                  placeholder="sk-…（本地模型无需密钥可留空）"
                   spellcheck="false"
                   style="padding-right: 36px; font-family: ui-monospace, monospace"
                 />
@@ -385,12 +598,15 @@ onMounted(() => {
                   <Eye v-else :size="15" />
                 </button>
               </div>
+              <div class="hint" style="margin-top: 4px">
+                有密钥就填，留空则不校验也不发送 Authorization 请求头（适配 Ollama / LM Studio / vLLM 等本地模型）。
+              </div>
             </div>
 
             <div style="display: flex; gap: 8px; margin-top: 16px">
               <button class="btn btn-primary" :disabled="saving" @click="saveAll">
                 <Loader2 v-if="saving" :size="14" class="spin" />
-                <Save v-else :size="14" /> 保存设置
+                <Save v-else :size="14" /> 保存并启用
               </button>
               <button class="btn" :disabled="testing" @click="runTest">
                 <Loader2 v-if="testing" :size="14" class="spin" />
@@ -610,6 +826,121 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.settings-view {
+  flex-direction: column;
+}
+.settings-subnav {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  background: #fff;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.subnav-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-2);
+  cursor: pointer;
+  transition: all 0.14s;
+}
+.subnav-tab:hover {
+  background: #f4f6fc;
+  color: var(--text);
+}
+.subnav-tab.active {
+  background: #eef1ff;
+  border-color: #d6ddfb;
+  color: #4338ca;
+}
+.subnav-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(67, 56, 202, 0.1);
+  color: #4338ca;
+}
+.profile-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  gap: 8px;
+}
+.profile-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: #fafbfe;
+  cursor: pointer;
+  transition: all 0.14s;
+  min-width: 0;
+}
+.profile-chip:hover {
+  border-color: #c7d0ee;
+  background: #f5f7ff;
+}
+.profile-chip.active {
+  border-color: var(--accent);
+  background: #eef1ff;
+  box-shadow: 0 0 0 2px rgba(79, 70, 229, 0.08);
+}
+.profile-chip.is-draft {
+  border-style: dashed;
+}
+.profile-chip-main {
+  flex: 1;
+  min-width: 0;
+}
+.profile-chip-name {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.profile-chip-name span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.profile-chip-sub {
+  margin-top: 2px;
+  font-size: 10.5px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.profile-del {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.profile-del:hover {
+  background: #fee2e2;
+  color: #dc2626;
+}
 .settings-page {
   overflow: auto;
 }

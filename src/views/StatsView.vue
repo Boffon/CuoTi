@@ -185,8 +185,8 @@ function reportScopeOf(): string {
 
 async function runAnalyze() {
   if (reportBusy.value) return
-  if (!state.settings.ai.apiKey.trim()) {
-    toast('请先在「设置」里填写 AI 接口与密钥，再生成分析报告', 'warning', 4200)
+  if (!state.settings.ai.baseUrl.trim()) {
+    toast('请先在「设置」里填写 AI 接口地址，再生成分析报告', 'warning', 4200)
     return
   }
   if (!hasData.value) {

@@ -817,8 +817,8 @@ function startAnswerFill() {
     return
   }
   answerPickError.value = ''
-  if (!state.settings.ai.apiKey.trim()) {
-    toast('「识别并填入」需要 AI 接口：请先在「设置」中填写密钥；也可直接点「仅存答案图」跳过识别', 'warning', 5200)
+  if (!state.settings.ai.baseUrl.trim()) {
+    toast('「识别并填入」需要 AI 接口：请先在「设置」中填写接口地址；也可直接点「仅存答案图」跳过识别', 'warning', 5200)
     return
   }
   if (hasAnswerContent(target)) {
@@ -1024,8 +1024,8 @@ function openPaper() {
 async function runLayout() {
   pendingLayout.value = false
   if (!draft.value) return
-  if (!state.settings.ai.apiKey.trim()) {
-    toast('请先在「设置」中填写 AI 接口与密钥', 'warning')
+  if (!state.settings.ai.baseUrl.trim()) {
+    toast('请先在「设置」中填写 AI 接口地址', 'warning')
     return
   }
   const question = draft.value
@@ -1059,8 +1059,8 @@ function startBatchLayout() {
     toast('已有识别任务进行中，请等待完成或先停止', 'info')
     return
   }
-  if (!state.settings.ai.apiKey.trim()) {
-    toast('请先在「设置」中填写 AI 接口与密钥', 'warning')
+  if (!state.settings.ai.baseUrl.trim()) {
+    toast('请先在「设置」中填写 AI 接口地址', 'warning')
     return
   }
   if (!unrecognizedQuestions.value.length) {

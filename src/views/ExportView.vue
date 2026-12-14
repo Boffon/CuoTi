@@ -442,8 +442,8 @@ async function runExport(list: Question[]) {
 }
 
 async function generateContent(question: Question): Promise<void> {
-  if (!state.settings.ai.apiKey.trim()) {
-    toast('请先在「设置」中填写 AI 接口与密钥', 'warning')
+  if (!state.settings.ai.baseUrl.trim()) {
+    toast('请先在「设置」中填写 AI 接口地址', 'warning')
     return
   }
   contentBusyId.value = question.id
@@ -462,8 +462,8 @@ async function generateContent(question: Question): Promise<void> {
 }
 
 async function generateAllContent() {
-  if (!state.settings.ai.apiKey.trim()) {
-    toast('请先在「设置」中填写 AI 接口与密钥', 'warning')
+  if (!state.settings.ai.baseUrl.trim()) {
+    toast('请先在「设置」中填写 AI 接口地址', 'warning')
     return
   }
   contentGeneratingAll.value = true

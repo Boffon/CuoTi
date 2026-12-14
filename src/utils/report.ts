@@ -1,5 +1,6 @@
 import type { AiSettings, StatsRange } from '../types'
 import { chat } from './ai'
+import { getPrompt } from './prompts'
 import { percent, rangeLabel, type Bucket, type KnowledgeRow, type Overview, type TagRow } from './stats'
 import { MASTERY_META } from '../types'
 
@@ -29,17 +30,6 @@ export interface StatsReportInput {
 
 /** 报告固定分节：既保证结构统一，也方便复制到微信/Word 后仍可读 */
 export const REPORT_SECTIONS = ['一、整体情况', '二、主要错因', '三、知识点掌握', '四、重点攻坚', '五、下一步建议']
-
-const SYSTEM_PROMPT = [
-  '你是一位经验丰富的一对一辅导老师兼教研员，擅长把学情数据讲给家长听。',
-  '请根据用户给出的学情数据，写一份中文分析报告。',
-  '硬性要求：',
-  '1. 只使用数据中出现的信息，不要编造分数、排名、题型、时间等任何未提供的细节；',
-  '2. 引用的数字必须与数据一致，不要自行四舍五入成不同结论；',
-  '3. 语言通俗，少用术语；每条要点一句话说清「什么现象 → 可能为什么 → 怎么办」；',
-  '4. 不要输出表格、代码块、HTML，不要写开场寒暄和结尾客套；',
-  '5. 严格使用下面给定的五个 Markdown 二级标题，不要增删或改名。'
-].join('\n')
 
 function sectionList(items: string[], empty = '暂无数据'): string {
   return items.length ? items.join('\n') : empty
@@ -120,7 +110,7 @@ export function buildStatsPrompt(input: StatsReportInput): { system: string; use
     })
   ].join('\n')
 
-  return { system: SYSTEM_PROMPT, user }
+  return { system: getPrompt('statsReport'), user }
 }
 
 /**
@@ -136,6 +126,69 @@ export async function generateStatsReport(config: AiSettings, input: StatsReport
       { role: 'user', content: user }
     ],
     { maxTokens: 1800, temperature: 0.4, timeoutMs: 120000 }
+  )
+  return content.trim()
+}
+
+export interface CheckinAnalysisItem {
+  index: number
+  text: string
+  questionType: string
+  knowledge: string[]
+  errorTags: string[]
+  mastery: 0 | 1 | 2
+  wrongCount: number
+}
+
+export interface CheckinAnalysisInput {
+  studentName: string
+  title: string
+  checkedInAt: string
+  teacherComment: string
+  items: CheckinAnalysisItem[]
+}
+
+/** 基于单次重做单的掌握情况与教师评语生成 AI 分析 */
+export async function generateCheckinAnalysis(config: AiSettings, input: CheckinAnalysisInput): Promise<string> {
+  const total = input.items.length
+  const mastered = input.items.filter((item) => item.mastery === 2).length
+  const half = input.items.filter((item) => item.mastery === 1).length
+  const unmastered = input.items.filter((item) => item.mastery === 0).length
+  const rate = total ? percent(mastered / total) : '0%'
+
+  const itemLines = input.items.slice(0, 30).map((item) => {
+    const label = MASTERY_META[item.mastery]?.label ?? '未掌握'
+    return [
+      `第${item.index}题 [${label}] (${item.questionType})`,
+      (item.text || '图片题').slice(0, 56),
+      `知识点：${item.knowledge.join('、') || '未分类'}`,
+      `错因：${item.errorTags.join('、') || '无'}`,
+      `累计错 ${item.wrongCount} 次`
+    ].join(' | ')
+  })
+
+  const user = [
+    `【学员】${input.studentName}`,
+    `【重做单】${input.title}`,
+    `【登记时间】${input.checkedInAt}`,
+    '',
+    '【本次掌握汇总】',
+    `共 ${total} 题：已掌握 ${mastered} 题、半懂 ${half} 题、未掌握 ${unmastered} 题（本次掌握率 ${rate}）。`,
+    '',
+    '【教师评语】',
+    input.teacherComment.trim() || '（教师暂未填写评语）',
+    '',
+    '【逐题掌握情况】',
+    sectionList(itemLines, '无题目明细')
+  ].join('\n')
+
+  const content = await chat(
+    config,
+    [
+      { role: 'system', content: getPrompt('checkinAnalysis') },
+      { role: 'user', content: user }
+    ],
+    { maxTokens: 1500, temperature: 0.4, timeoutMs: 120000 }
   )
   return content.trim()
 }

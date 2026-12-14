@@ -3,9 +3,10 @@ import { db, repositories } from '../db'
 import { disposeAllSources } from '../utils/source'
 import { DEFAULT_LESSON_INTERVAL_DAYS, DEFAULT_REVIEW_LESSON_STEPS, type AppSettings, type Question, type StatsRange } from '../types'
 import { defaultSettings, resetBatchLayout, state, ui } from './state'
-import { saveSettings, setActiveStudent } from './settings'
+import { normalizeAiProfiles, saveSettings, setActiveStudent } from './settings'
 import { normalizeLoadedQuestion } from './questions'
 import { normalizeLayoutCols } from '../utils/layoutMode'
+import { setActivePrompts } from '../utils/prompts'
 
 export * from './state'
 export * from './students'
@@ -55,16 +56,25 @@ async function cleanupLegacyPresetKnowledge(): Promise<void> {
 }
 
 function mergeSettings(saved: AppSettings | undefined): AppSettings {
-  if (!saved) return structuredClone(defaultSettings)
+  const merged: AppSettings = !saved
+    ? structuredClone(defaultSettings)
+    : {
+        ...defaultSettings,
+        ...saved,
+        ai: { ...defaultSettings.ai, ...(saved.ai ?? {}) },
+        aiPrompts: saved.aiPrompts ? { ...saved.aiPrompts } : {},
+        lessonIntervalDays:
+          saved.lessonIntervalDays && saved.lessonIntervalDays > 0
+            ? saved.lessonIntervalDays
+            : DEFAULT_LESSON_INTERVAL_DAYS,
+        reviewLessonSteps: saved.reviewLessonSteps?.length ? saved.reviewLessonSteps : DEFAULT_REVIEW_LESSON_STEPS
+      }
+  const normalized = normalizeAiProfiles(merged)
   return {
-    ...defaultSettings,
-    ...saved,
-    ai: { ...defaultSettings.ai, ...(saved.ai ?? {}) },
-    lessonIntervalDays:
-      saved.lessonIntervalDays && saved.lessonIntervalDays > 0
-        ? saved.lessonIntervalDays
-        : DEFAULT_LESSON_INTERVAL_DAYS,
-    reviewLessonSteps: saved.reviewLessonSteps?.length ? saved.reviewLessonSteps : DEFAULT_REVIEW_LESSON_STEPS
+    ...merged,
+    ai: normalized.ai,
+    aiProfiles: normalized.aiProfiles,
+    activeAiProfileId: normalized.activeAiProfileId
   }
 }
 
@@ -88,6 +98,7 @@ export async function initStore(): Promise<void> {
   state.sessions = sessions.sort((a, b) => b.started_at.localeCompare(a.started_at))
   state.attempts = attempts.sort((a, b) => a.created_at.localeCompare(b.created_at))
   state.settings = mergeSettings(settings)
+  setActivePrompts(state.settings.aiPrompts)
   // 版式偏好跟着设置走；老数据没有这个字段就落到默认双列
   ui.layoutCols = normalizeLayoutCols(state.settings.layoutCols)
 

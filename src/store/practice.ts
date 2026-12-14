@@ -83,7 +83,11 @@ export function resultToMastery(result: AttemptResult): Mastery {
  * - 同步更新每道题的三档掌握度、错因、攻克日期与累计做错次数（修改旧登记时按差值修正，避免重复加错次）
  * - 标记重做单为「已登记」
  */
-export async function submitExportCheckin(sessionId: number, items: CheckinItem[]): Promise<PracticeSession | null> {
+export async function submitExportCheckin(
+  sessionId: number,
+  items: CheckinItem[],
+  teacherComment?: string
+): Promise<PracticeSession | null> {
   const index = state.sessions.findIndex((s) => s.id === sessionId)
   if (index < 0) return null
 
@@ -151,7 +155,26 @@ export async function submitExportCheckin(sessionId: number, items: CheckinItem[
     ...session,
     status: 'done',
     finished_at: nowIso,
-    right_count: masteredCount
+    right_count: masteredCount,
+    ...(teacherComment !== undefined ? { teacher_comment: teacherComment.trim() || undefined } : {})
+  }
+  state.sessions[index] = next
+  await db.put('sessions', plainOf(next))
+  return next
+}
+
+/** 更新重做单的教师评语或 AI 分析结果 */
+export async function updateSessionFeedback(
+  sessionId: number,
+  patch: { teacher_comment?: string; ai_analysis?: string }
+): Promise<PracticeSession | null> {
+  const index = state.sessions.findIndex((s) => s.id === sessionId)
+  if (index < 0) return null
+  const current = state.sessions[index]
+  const next: PracticeSession = {
+    ...current,
+    ...(patch.teacher_comment !== undefined ? { teacher_comment: patch.teacher_comment.trim() || undefined } : {}),
+    ...(patch.ai_analysis !== undefined ? { ai_analysis: patch.ai_analysis.trim() || undefined } : {})
   }
   state.sessions[index] = next
   await db.put('sessions', plainOf(next))

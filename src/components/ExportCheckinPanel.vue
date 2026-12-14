@@ -1,6 +1,19 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
-import { Check, CheckCircle2, ClipboardCheck, FileDown, Loader2, Maximize2, RotateCcw, Trash2 } from 'lucide-vue-next'
+import {
+  Check,
+  CheckCircle2,
+  ClipboardCheck,
+  Copy,
+  FileDown,
+  Loader2,
+  Maximize2,
+  MessageSquareText,
+  RotateCcw,
+  Save,
+  Sparkles,
+  Trash2
+} from 'lucide-vue-next'
 import AppModal from './AppModal.vue'
 import {
   attemptsOfSession,
@@ -9,9 +22,12 @@ import {
   resultToMastery,
   state,
   submitExportCheckin,
-  ui
+  ui,
+  updateSessionFeedback
 } from '../store'
 import { toast } from '../composables/toast'
+import { copyText } from '../utils/clipboard'
+import { generateCheckinAnalysis } from '../utils/report'
 import { DEFAULT_ERROR_TAGS, MASTERY_META, type Mastery, type PracticeSession, type Question } from '../types'
 
 interface DraftEntry {
@@ -20,12 +36,28 @@ interface DraftEntry {
 }
 
 const saving = ref(false)
+const savingComment = ref(false)
 const previewImage = ref('')
 const pendingDelete = ref<PracticeSession | null>(null)
 const selectedSessionId = ref<number | null>(null)
 
+/** 教师评语草稿 */
+const commentDraft = ref('')
+/** AI 分析弹窗状态 */
+const aiOpen = ref(false)
+const aiBusy = ref(false)
+const aiError = ref('')
+const aiText = ref('')
+
 /** 每道题当前的登记草稿（以 question.id 为键） */
 const draftMap = reactive<Record<number, DraftEntry>>({})
+
+/** 当前重做单是否已完成掌握情况录入 */
+const isCheckedIn = computed(() => activeSession.value?.status === 'done')
+const commentDirty = computed(() => {
+  if (!activeSession.value) return false
+  return commentDraft.value.trim() !== (activeSession.value.teacher_comment ?? '').trim()
+})
 
 const activeStudentName = computed(
   () => state.students.find((s) => s.id === ui.activeStudentId)?.name ?? '全部学员'
@@ -83,6 +115,9 @@ function formatTime(iso: string | undefined): string {
 /** 选中某份重做单时初始化登记草稿：已登记过则回填上次登记结果，否则沿用题目当前掌握度 */
 function loadDraft(session: PracticeSession | null) {
   for (const key of Object.keys(draftMap)) delete draftMap[Number(key)]
+  commentDraft.value = session?.teacher_comment ?? ''
+  aiText.value = session?.ai_analysis ?? ''
+  aiError.value = ''
   if (!session) return
   const attempts = attemptsOfSession(session.id)
   const attemptByQ = new Map(attempts.map((a) => [a.question_id, a]))
@@ -162,15 +197,109 @@ async function saveCheckin() {
       mastery: draftMap[row.id]?.mastery ?? row.question.mastery,
       errorTags: draftMap[row.id]?.errorTags
     }))
-    await submitExportCheckin(session.id, items)
+    await submitExportCheckin(session.id, items, commentDraft.value)
     toast(
-      `登记完成：已掌握 ${summary.value.mastered} 题 · 半懂 ${summary.value.half} 题 · 未掌握 ${summary.value.unmastered} 题`,
+      `登记完成：已掌握 ${summary.value.mastered} 题 · 半懂 ${summary.value.half} 题 · 未掌握 ${summary.value.unmastered} 题，现在可以填写教师评语或使用 AI 分析`,
       'success',
-      3800
+      4200
     )
   } finally {
     saving.value = false
   }
+}
+
+async function saveComment(silent = false) {
+  const session = activeSession.value
+  if (!session || !isCheckedIn.value) return
+  savingComment.value = true
+  try {
+    await updateSessionFeedback(session.id, { teacher_comment: commentDraft.value })
+    if (!silent) toast('教师评语已保存', 'success', 2200)
+  } finally {
+    savingComment.value = false
+  }
+}
+
+interface ReportLine {
+  kind: 'h' | 'li' | 'p'
+  text: string
+}
+
+const aiLines = computed<ReportLine[]>(() => {
+  const lines: ReportLine[] = []
+  for (const raw of aiText.value.split('\n')) {
+    const text = raw.trim()
+    if (!text) continue
+    if (/^#{1,4}\s/.test(text)) {
+      lines.push({ kind: 'h', text: text.replace(/^#{1,4}\s*/, '') })
+    } else if (/^[-*•]\s+/.test(text)) {
+      lines.push({ kind: 'li', text: text.replace(/^[-*•]\s+/, '') })
+    } else if (/^\d+[.、)]\s*/.test(text)) {
+      lines.push({ kind: 'li', text })
+    } else {
+      lines.push({ kind: 'p', text })
+    }
+  }
+  return lines
+})
+
+/** 打开 AI 分析：若已有历史结果且未指定重算，直接展示；否则调用 AI 生成 */
+async function openAiAnalysis(regenerate = false) {
+  const session = activeSession.value
+  if (!session || !isCheckedIn.value || aiBusy.value) return
+  if (commentDirty.value) await saveComment(true)
+  if (!regenerate && session.ai_analysis) {
+    aiText.value = session.ai_analysis
+    aiError.value = ''
+    aiOpen.value = true
+    return
+  }
+  if (!state.settings.ai.baseUrl.trim()) {
+    toast('请先在「设置」里填写 AI 接口地址，再使用 AI 分析', 'warning', 4200)
+    return
+  }
+  if (!validRows.value.length) {
+    toast('当前重做单没有可分析的题目', 'warning')
+    return
+  }
+  aiOpen.value = true
+  aiBusy.value = true
+  aiError.value = ''
+  aiText.value = ''
+  try {
+    const result = await generateCheckinAnalysis(state.settings.ai, {
+      studentName: studentNameOf(session),
+      title: session.title,
+      checkedInAt: formatTime(session.finished_at || session.started_at),
+      teacherComment: commentDraft.value,
+      items: validRows.value.map((row) => ({
+        index: row.index,
+        text: row.question.text || '',
+        questionType: row.question.question_type || '其他',
+        knowledge: row.question.knowledge ?? [],
+        errorTags: draftMap[row.id]?.errorTags ?? row.question.error_tags ?? [],
+        mastery: draftMap[row.id]?.mastery ?? row.question.mastery,
+        wrongCount: row.question.wrong_count || 1
+      }))
+    })
+    aiText.value = result
+    await updateSessionFeedback(session.id, { ai_analysis: result })
+  } catch (error) {
+    aiError.value = (error as Error).message || 'AI 分析失败，请稍后重试'
+    toast('AI 分析失败：' + aiError.value, 'error', 6000)
+  } finally {
+    aiBusy.value = false
+  }
+}
+
+async function copyAiAnalysis() {
+  if (!aiText.value) return
+  const ok = await copyText(aiText.value)
+  toast(
+    ok ? 'AI 分析已复制，可直接粘贴到微信或 Word' : '复制失败，可手动选中文本按 Ctrl+C',
+    ok ? 'success' : 'warning',
+    3200
+  )
 }
 
 /** 把本重做单中仍未掌握/半懂的题目重新带回导出区 */
@@ -253,7 +382,9 @@ async function confirmDelete() {
             </div>
             <div class="record-time">
               <span>{{ formatTime(item.started_at) }}</span>
-              <span v-if="item.note">{{ item.note }}</span>
+              <span v-if="item.ai_analysis" style="color: #4338ca">已AI分析</span>
+              <span v-else-if="item.teacher_comment" style="color: #0f7d52">有评语</span>
+              <span v-else-if="item.note">{{ item.note }}</span>
             </div>
           </button>
         </div>
@@ -375,6 +506,37 @@ async function confirmDelete() {
               </button>
             </div>
           </div>
+          <div class="comment-card" :class="{ locked: !isCheckedIn }">
+            <div class="comment-head">
+              <div class="comment-title">
+                <MessageSquareText :size="14" />
+                <span>教师评语</span>
+                <span v-if="!isCheckedIn" class="hint" style="font-weight: 400">（请先保存本次掌握情况录入后再填写）</span>
+              </div>
+              <button
+                v-if="isCheckedIn && commentDirty"
+                type="button"
+                class="btn btn-sm"
+                :disabled="savingComment"
+                @click="saveComment(false)"
+              >
+                <Loader2 v-if="savingComment" :size="12" class="spin" />
+                <Save v-else :size="12" /> 保存评语
+              </button>
+            </div>
+            <textarea
+              v-model="commentDraft"
+              class="comment-input"
+              rows="3"
+              :disabled="!isCheckedIn"
+              :placeholder="
+                isCheckedIn
+                  ? '输入对孩子本次做题的评语、课堂表现或下节课提醒（AI 分析会结合评语一起生成建议）…'
+                  : '完成上方掌握情况录入并点击右下角「保存登记结果」后，即可输入教师评语并启用 AI 分析'
+              "
+              @blur="commentDirty && saveComment(true)"
+            />
+          </div>
         </div>
 
         <div class="checkin-footer">
@@ -384,14 +546,68 @@ async function confirmDelete() {
             <span class="stat-pill m1">半懂 {{ summary.half }}</span>
             <span class="stat-pill m0">未掌握 {{ summary.unmastered }}</span>
           </div>
-          <button class="btn btn-primary" :disabled="saving || !validRows.length" @click="saveCheckin">
-            <Loader2 v-if="saving" :size="14" class="spin" />
-            <Check v-else :size="14" />
-            {{ activeSession.status === 'done' ? '更新登记结果' : '保存登记结果' }}
-          </button>
+          <div class="footer-actions">
+            <button
+              type="button"
+              class="btn ai-btn"
+              :class="{ 'is-disabled': !isCheckedIn }"
+              :disabled="!isCheckedIn || aiBusy"
+              :title="isCheckedIn ? '结合本次掌握情况与教师评语生成 AI 分析' : '请先点击「保存登记结果」录入掌握情况'"
+              @click="openAiAnalysis(false)"
+            >
+              <Loader2 v-if="aiBusy" :size="14" class="spin" />
+              <Sparkles v-else :size="14" />
+              {{ aiBusy ? 'AI 分析中…' : activeSession.ai_analysis ? 'AI 分析（查看）' : 'AI 分析' }}
+            </button>
+            <button class="btn btn-primary" :disabled="saving || !validRows.length" @click="saveCheckin">
+              <Loader2 v-if="saving" :size="14" class="spin" />
+              <Check v-else :size="14" />
+              {{ activeSession.status === 'done' ? '更新登记结果' : '保存登记结果' }}
+            </button>
+          </div>
         </div>
       </section>
     </template>
+
+    <AppModal v-if="aiOpen" title="本次重做单 · AI 学情分析" :width="760" @close="aiOpen = false">
+      <template #description>
+        {{ activeSession ? `${studentNameOf(activeSession)} · ${activeSession.title}` : '' }} · 结合本次掌握情况与教师评语生成，可直接复制发给家长。
+      </template>
+
+      <div v-if="aiBusy" class="ai-loading">
+        <Loader2 :size="18" class="spin" />
+        <div>
+          <div style="font-weight: 600; font-size: 13.5px">正在结合掌握情况与教师评语分析…</div>
+          <div class="hint" style="margin-top: 2px">通常需要 5~30 秒，本地模型首次加载可能稍慢。</div>
+        </div>
+      </div>
+
+      <div v-else-if="aiError" class="ai-error">
+        <div style="font-weight: 600; color: #b91c1c">分析失败</div>
+        <div style="margin: 6px 0; font-size: 13px; color: #7f1d1d">{{ aiError }}</div>
+        <div class="hint">请检查「设置」里的 AI 接口地址、模型名是否可用，或稍后点击「重试」。</div>
+      </div>
+
+      <article v-else class="ai-report-body">
+        <template v-for="(line, index) in aiLines" :key="index">
+          <h4 v-if="line.kind === 'h'" class="ai-h">{{ line.text }}</h4>
+          <div v-else-if="line.kind === 'li'" class="ai-li"><i class="ai-dot" />{{ line.text }}</div>
+          <p v-else class="ai-p">{{ line.text }}</p>
+        </template>
+      </article>
+
+      <template #actions>
+        <button class="btn" @click="aiOpen = false">关闭</button>
+        <button class="btn" :disabled="aiBusy" @click="openAiAnalysis(true)">
+          <RotateCcw v-if="aiError" :size="13" />
+          <Sparkles v-else :size="13" />
+          {{ aiError ? '重试' : '重新生成' }}
+        </button>
+        <button v-if="aiText && !aiBusy" class="btn btn-primary" @click="copyAiAnalysis">
+          <Copy :size="13" /> 复制全文
+        </button>
+      </template>
+    </AppModal>
 
     <AppModal v-if="previewImage" title="题目图片预览" :width="720" @close="previewImage = ''">
       <img :src="previewImage" style="width: 100%; border-radius: 8px; border: 1px solid var(--border)" />
@@ -757,6 +973,125 @@ async function confirmDelete() {
 .stat-pill.m0 {
   background: #fdeced;
   color: #c02b31;
+}
+.footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ai-btn {
+  background: #eef1ff;
+  border-color: #c7d2fe;
+  color: #4338ca;
+  font-weight: 600;
+}
+.ai-btn:hover:not(:disabled) {
+  background: #e0e7ff;
+  border-color: #a5b4fc;
+}
+.ai-btn.is-disabled,
+.ai-btn:disabled {
+  background: #f1f5f9;
+  border-color: #e2e8f0;
+  color: #94a3b8;
+  cursor: not-allowed;
+  opacity: 1;
+}
+.comment-card {
+  margin-top: 6px;
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+.comment-card.locked {
+  background: #f8fafc;
+  border-style: dashed;
+}
+.comment-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.comment-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text);
+}
+.comment-input {
+  width: 100%;
+  resize: vertical;
+  min-height: 70px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text);
+  background: #fff;
+  box-sizing: border-box;
+}
+.comment-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.1);
+}
+.comment-input:disabled {
+  background: #f1f5f9;
+  color: #94a3b8;
+  cursor: not-allowed;
+}
+.ai-loading {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 20px 10px;
+}
+.ai-error {
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+}
+.ai-report-body {
+  max-height: 60vh;
+  overflow: auto;
+  padding: 4px 2px;
+  line-height: 1.75;
+  font-size: 13.5px;
+  color: var(--text);
+}
+.ai-h {
+  margin: 14px 0 6px;
+  font-size: 14px;
+  font-weight: 700;
+  color: #312e81;
+}
+.ai-h:first-child {
+  margin-top: 0;
+}
+.ai-p {
+  margin: 4px 0 8px;
+}
+.ai-li {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin: 4px 0;
+}
+.ai-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  margin-top: 9px;
+  flex-shrink: 0;
 }
 .spin {
   animation: spin 0.8s linear infinite;
