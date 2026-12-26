@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { AlertTriangle, CalendarRange, Clock, Copy, Database, Loader2, RotateCcw, Sparkles, TrendingUp } from 'lucide-vue-next'
+import { AlertTriangle, CalendarRange, Clock, Copy, Database, Download, Loader2, RotateCcw, Sparkles, TrendingUp } from 'lucide-vue-next'
+import { isTauri } from '@tauri-apps/api/core'
+import { save } from '@tauri-apps/plugin-dialog'
 import AppModal from '../components/AppModal.vue'
 import { clearStatsRange, setActiveStudent, setStatsRange, state, ui } from '../store'
 import { MASTERY_META } from '../types'
@@ -19,6 +21,10 @@ import {
 import { addDays, todayKey } from '../utils/practice'
 import { generateStatsReport, type ReportSample, type StatsReportInput } from '../utils/report'
 import { copyText } from '../utils/clipboard'
+import { downloadBlob } from '../utils/image'
+import { blobToBase64 } from '../utils/base64'
+import { writeFileAt } from '../utils/storage'
+import { buildStudentExcel } from '../utils/studentExcel'
 import { toast } from '../composables/toast'
 
 /* ---------------- 统计范围 ---------------- */
@@ -133,6 +139,50 @@ async function pick(studentId: number | null) {
   await setActiveStudent(studentId)
 }
 
+/* ---------------- 学情 Excel 导出 ---------------- */
+
+const excelBusy = ref(false)
+
+/** 导出当前学员 + 当前时间范围口径的学情表：知识点统计、掌握率、错题明细、每次重做记录 */
+async function exportExcel() {
+  if (excelBusy.value) return
+  if (!hasData.value) {
+    toast('当前范围内没有错题数据，换个时间段，或点「全部」后再导出', 'warning', 4600)
+    return
+  }
+  excelBusy.value = true
+  try {
+    const student = ui.activeStudentId == null ? null : state.students.find((s) => s.id === ui.activeStudentId)
+    const studentName = ui.activeStudentId == null ? '全部学员' : student?.name ?? '未指定学员'
+    const scopeLabel = `${rangeText.value}${rangeDayCount.value ? `（${rangeDayCount.value} 天）` : ''}`
+    const { blob, filename } = await buildStudentExcel({
+      studentName,
+      gradeLabel: student?.grade ?? '',
+      scopeLabel,
+      questions: scoped.value.questions,
+      attempts: scoped.value.attempts,
+      sessions: scoped.value.sessions,
+      papers: scoped.value.papers,
+      allQuestions: state.questions,
+      allPapers: state.papers,
+      generatedAt: new Date().toLocaleString('zh-CN', { hour12: false })
+    })
+    if (isTauri()) {
+      const path = await save({ defaultPath: filename, filters: [{ name: 'Excel', extensions: ['xlsx'] }] })
+      if (!path) return
+      await writeFileAt(path, await blobToBase64(blob))
+      toast(`已导出学情表：${path}`, 'success', 4600)
+    } else {
+      downloadBlob(blob, filename)
+      toast(`已导出「${filename}」`, 'success', 4200)
+    }
+  } catch (error) {
+    toast('导出 Excel 失败：' + ((error as Error).message || '未知错误'), 'error', 5200)
+  } finally {
+    excelBusy.value = false
+  }
+}
+
 /* ---------------- AI 分析报告 ---------------- */
 
 const reportOpen = ref(false)
@@ -141,11 +191,11 @@ const reportText = ref('')
 const reportError = ref('')
 const reportScope = ref('')
 
-/** 报告里的题目样本：只取范围内的题，最多 18 条，控制 token */
+/** 报告里的题目样本：只取范围内的题，最多 24 条，兼顾覆盖度与 token */
 const samples = computed<ReportSample[]>(() =>
   [...scoped.value.questions]
     .sort((a, b) => (b.wrong_count || 0) - (a.wrong_count || 0) || a.mastery - b.mastery)
-    .slice(0, 18)
+    .slice(0, 24)
     .map((q) => ({
       text: q.text || '',
       questionType: q.question_type || '未分类',
@@ -282,6 +332,16 @@ watch([() => range.value?.from, () => range.value?.to, () => ui.activeStudentId]
           <span class="range-chip" :class="{ active: rangeActive }">
             {{ rangeText }}{{ rangeDayCount ? ` · ${rangeDayCount} 天` : '' }}
           </span>
+          <button
+            class="btn btn-sm"
+            :disabled="excelBusy || !hasData"
+            title="导出当前学员与时间范围内的知识点统计、掌握率与每次重做记录（Excel）"
+            @click="exportExcel"
+          >
+            <Loader2 v-if="excelBusy" :size="13" class="spin" />
+            <Download v-else :size="13" />
+            {{ excelBusy ? '导出中…' : '导出 Excel' }}
+          </button>
           <button class="btn btn-primary btn-sm" :disabled="reportBusy" @click="runAnalyze">
             <Loader2 v-if="reportBusy" :size="13" class="spin" />
             <Sparkles v-else :size="13" />

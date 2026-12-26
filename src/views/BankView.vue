@@ -9,6 +9,7 @@ import {
   ClipboardPaste,
   FileDown,
   Filter,
+  GraduationCap,
   Loader2,
   Maximize2,
   RotateCcw,
@@ -22,6 +23,7 @@ import {
 } from 'lucide-vue-next'
 import AppModal from '../components/AppModal.vue'
 import ContentEditor from '../components/ContentEditor.vue'
+import GradeSelect from '../components/GradeSelect.vue'
 import LayoutSwitch from '../components/LayoutSwitch.vue'
 import QuestionPaperView from '../components/QuestionPaperView.vue'
 import QuickShotDialog from '../components/QuickShotDialog.vue'
@@ -60,7 +62,7 @@ import { answerSourceLabel, hasAnswerContent, isImageOnlyAnswer } from '../utils
 import { compressImage } from '../utils/image'
 import { invertIdSelection, selectAllIds, toggleIdSelection } from '../utils/selection'
 import { sortBankQuestions, type BankSortMode } from '../utils/questionOrder'
-import { COMMON_SUBJECTS, DIFFICULTY_LABELS, MASTERY_META, QUESTION_TYPES, TYPE_BADGE_CLASS, GRADES, DEFAULT_ERROR_TAGS, type AnswerBlock, type ContentDoc, type LayoutCols, type Mastery, type Question } from '../types'
+import { COMMON_SUBJECTS, DIFFICULTY_LABELS, MASTERY_META, QUESTION_TYPES, TYPE_BADGE_CLASS, DEFAULT_ERROR_TAGS, gradeRank, type AnswerBlock, type ContentDoc, type LayoutCols, type Mastery, type Question } from '../types'
 
 const keyword = ref(ui.bankKeyword || '')
 const filterSubject = ref('')
@@ -110,6 +112,9 @@ const judging = ref(false)
 /** 批量设置科目的面板与草稿值 */
 const subjectModal = ref(false)
 const bulkSubject = ref('')
+/** 批量设置年级的面板与草稿值 */
+const gradeModal = ref(false)
+const bulkGrade = ref('')
 /** 右侧属性面板的科目输入草稿：输入过程中不回写题库，失焦/回车才落盘 */
 const subjectDraft = ref('')
 const imagePreview = ref('')
@@ -223,15 +228,11 @@ const subjectCandidates = computed(() =>
     )
   )
 )
-const gradeOptions = computed(() => {
-  const rank = (grade: string) => {
-    const index = GRADES.indexOf(grade)
-    return index === -1 ? GRADES.length : index
-  }
-  return Array.from(new Set(state.questions.map((q) => contextOfQuestion(q).grade.trim()).filter(Boolean))).sort(
-    (a, b) => rank(a) - rank(b) || a.localeCompare(b, 'zh-CN')
+const gradeOptions = computed(() =>
+  Array.from(new Set(state.questions.map((q) => contextOfQuestion(q).grade.trim()).filter(Boolean))).sort(
+    (a, b) => gradeRank(a) - gradeRank(b) || a.localeCompare(b, 'zh-CN')
   )
-})
+)
 const knowledgeOptions = computed(() => Array.from(new Set(state.questions.flatMap((q) => q.knowledge))).sort((a, b) => a.localeCompare(b, 'zh-CN')))
 const errorTagOptions = computed(() => {
   const used = state.questions.flatMap((q) => q.error_tags ?? [])
@@ -487,6 +488,59 @@ function refreshDraftSource(ids: number[]): void {
   if (!fresh) return
   current.source = { ...fresh.source }
   subjectDraft.value = fresh.source.subject
+}
+
+/** 打开批量设年级面板，预填第一道选中题的年级方便微调 */
+function openGradeModal() {
+  if (!ui.exportIds.length) {
+    toast('请先勾选题目', 'warning')
+    return
+  }
+  const first = state.questions.find((q) => q.id === ui.exportIds[0])
+  bulkGrade.value = first ? contextOfQuestion(first).grade.trim() : ''
+  gradeModal.value = true
+}
+
+/**
+ * 批量设置年级：只改所选题目自身的来源快照，不影响所属试卷与其他同卷题目。
+ * 传入空字符串表示清除年级（回到「未设年级」）。
+ */
+async function applyGradeToSelected(grade: string): Promise<void> {
+  const ids = [...ui.exportIds]
+  if (!ids.length) return
+  const value = grade.trim()
+  let changed = 0
+  for (const id of ids) {
+    const question = state.questions.find((q) => q.id === id)
+    if (!question) continue
+    const ctx = contextOfQuestion(question)
+    if (ctx.grade.trim() === value) continue
+    await updateQuestion(id, { source: { ...ctx, grade: value } })
+    changed += 1
+  }
+  refreshDraftSource(ids)
+  gradeModal.value = false
+  if (!changed) {
+    toast('所选题目的年级没有变化', 'info', 2400)
+    return
+  }
+  toast(
+    value ? `已把 ${changed} 道题的年级设为「${value}」` : `已清除 ${changed} 道题的年级`,
+    'success',
+    2800
+  )
+}
+
+/** 单题改年级：改完即落盘，不需要再点保存 */
+async function onGradeChange(grade: string): Promise<void> {
+  const question = draft.value
+  if (!question) return
+  const ctx = contextOfQuestion(question)
+  if (ctx.grade.trim() === grade.trim()) return
+  const source = { ...ctx, grade }
+  question.source = source
+  await updateQuestion(question.id, { source })
+  toast(grade ? `年级已设为「${grade}」` : '已清除该题年级', 'success', 2000)
 }
 
 /**
@@ -1225,6 +1279,9 @@ onBeforeUnmount(() => {
               <Sparkles :size="12" /> 批量设掌握度
             </button>
             <button class="btn btn-sm" @click="openSubjectModal"><Tag :size="12" /> 设置科目</button>
+            <button class="btn btn-sm" title="把所选题目统一设为同一学年 / 学期" @click="openGradeModal">
+              <GraduationCap :size="12" /> 设置年级
+            </button>
             <select class="select filter-select" style="width: 116px" value="" @change="onBulkTag">
               <option value="">批量打错因…</option>
               <option v-for="t in errorTagOptions" :key="t" :value="t">{{ t }}</option>
@@ -1402,6 +1459,16 @@ onBeforeUnmount(() => {
             />
           </label>
           <label class="inspector-attr">
+            <span>年级</span>
+            <GradeSelect
+              :model-value="contextOfQuestion(draft).grade"
+              class="select"
+              allow-empty
+              empty-label="未设置年级"
+              @update:model-value="onGradeChange"
+            />
+          </label>
+          <label class="inspector-attr">
             <span>题型</span>
             <select class="select" :value="draft.question_type" @change="onQuestionTypeChange">
               <option v-for="type in QUESTION_TYPES" :key="type" :value="type">{{ type }}</option>
@@ -1518,6 +1585,25 @@ onBeforeUnmount(() => {
         <button class="btn" :disabled="!bulkSubject.trim()" @click="applySubjectToSelected('')">清除科目</button>
         <button class="btn btn-primary" @click="applySubjectToSelected(bulkSubject)">
           <Tag :size="14" /> 应用到所选 ({{ ui.exportIds.length }})
+        </button>
+      </template>
+    </AppModal>
+
+    <AppModal v-if="gradeModal" title="设置所选题目的年级" :z-index="95" @close="gradeModal = false">
+      <template #description>
+        将作用于已选的 {{ ui.exportIds.length }} 道题。只改这些题目自身的年级快照，不影响所属试卷与其他同卷题目。
+      </template>
+      <div class="field">
+        <label class="label">年级</label>
+        <GradeSelect v-model="bulkGrade" class="select" allow-empty empty-label="未设置年级" />
+      </div>
+      <div class="hint" style="margin-top: 10px; line-height: 1.7">
+        年级区分上/下学期（如「高一上」「高一下」）。整份试卷的年级若有误，也可到「录入」页编辑试卷。
+      </div>
+      <template #actions>
+        <button class="btn" @click="gradeModal = false">取消</button>
+        <button class="btn btn-primary" @click="applyGradeToSelected(bulkGrade)">
+          <GraduationCap :size="14" /> 应用到所选 ({{ ui.exportIds.length }})
         </button>
       </template>
     </AppModal>

@@ -149,6 +149,22 @@ async function requestAiHttp(input: {
   }
 }
 
+/**
+ * 去掉推理模型泄露到正文里的思考过程，只留下最终答复：
+ * - 成对的 <think>…</think> / <thinking> / <reasoning> / <thought> / <analysis> 标签整块；
+ * - 未闭合的开标签（推理被截断或模型漏写闭合标签时常见）：从该标签到结尾都视为思考过程；
+ * - 散落的闭合标签。
+ * 这些内容属于模型内部推理，不应展示给用户，也不能当作最终答案返回。
+ */
+export function stripReasoning(raw: string): string {
+  const tags = 'think|thinking|thought|reasoning|analysis'
+  let text = raw ?? ''
+  text = text.replace(new RegExp(`<(${tags})>[\\s\\S]*?<\\/\\1>`, 'gi'), '')
+  text = text.replace(new RegExp(`<(${tags})>[\\s\\S]*$`, 'gi'), '')
+  text = text.replace(new RegExp(`<\\/(${tags})>`, 'gi'), '')
+  return text.trim()
+}
+
 /** 通用对话请求，content 支持纯文本或 OpenAI 多模态数组（文字 + 图片） */
 export async function chat(config: AiSettings, messages: ChatMessage[], options: ChatOptions = {}): Promise<string> {
   const baseUrl = normalizeAiBaseUrl(config.baseUrl)
@@ -232,12 +248,14 @@ export async function chat(config: AiSettings, messages: ChatMessage[], options:
       : Array.isArray(raw)
         ? raw.map((part: any) => (typeof part === 'string' ? part : part?.text ?? '')).join('')
         : ''
-  // 兼容推理模型（DeepSeek-R1 / QwQ / Qwen3 等）的 <think> 标签或 reasoning_content 兜底
-  const cleaned = content.replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
+  // 推理模型（DeepSeek-R1 / QwQ / Qwen3 等）会把思考过程写进正文标签或 reasoning_content：
+  // 无论哪种形式都只取最终答复，思考内容一律不返回、不展示
+  const cleaned = stripReasoning(content)
   if (cleaned) return cleaned
-  if (content.trim()) return content.trim()
   const reasoning = typeof msg?.reasoning_content === 'string' ? msg.reasoning_content.trim() : typeof msg?.reasoning === 'string' ? msg.reasoning.trim() : ''
-  if (reasoning) return reasoning
+  if (reasoning) {
+    throw new Error('模型只返回了思考过程，没有给出最终回答；请稍后重试，或在「设置」中换用非推理模型')
+  }
   throw new Error('AI 接口未返回内容')
 }
 

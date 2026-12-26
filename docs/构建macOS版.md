@@ -57,7 +57,7 @@ chmod +x build-mac.sh
 ./build-mac.sh universal    # Intel + M 芯片通用包，体积约翻倍，编译更久
 ```
 
-脚本会依次完成：检查环境 → 清掉 Windows 残留依赖 → `npm ci` → `rustup target add` → `tauri build` → ad-hoc 签名与校验 → 打印产物路径。
+脚本会依次完成：检查环境 → 清掉 Windows 残留依赖 → `npm ci` → `rustup target add` → `tauri build`（只出 `.app`）→ ad-hoc 签名与校验 → 用 `hdiutil` 生成 DMG（附 `安装说明.txt`）→ 打印产物路径。
 
 耗时参考：首次 10~20 分钟（Rust 全量编译），之后改代码增量 1~3 分钟。
 
@@ -66,11 +66,13 @@ chmod +x build-mac.sh
 ```
 src-tauri/target/aarch64-apple-darwin/release/bundle/
 ├─ macos/cuoti.app
-└─ dmg/cuoti_0.6.1_aarch64.dmg
+└─ dmg/cuoti_0.7.4_aarch64.dmg      # arm64 为 M 系列原生包；universal 模式文件名后缀不同
 ```
 
-1. 双击 `.dmg`，把「知错」拖进「应用程序」。
-2. 未做 Apple 公证，首次打开可能被 Gatekeeper 拦：右键点 App →「打开」→ 再点「打开」。
+1. 双击 `.dmg`，把「知错」拖进「应用程序」（DMG 里附了 `安装说明.txt`）。
+2. 未做 Apple 公证，首次打开可能被 Gatekeeper 拦：
+   - macOS 15 及以上：打开「系统设置 → 隐私与安全性」，在底部「安全性」处点「仍要打开」；
+   - 或直接清除隔离属性（见下）。
 3. 若提示「已损坏，无法打开」，终端执行：
 
 ```bash
@@ -112,7 +114,7 @@ Tauri 会自动签名并提交公证（首次多花几分钟）。没有证书�
 | `ld: framework not found Security` | 同上，工具链不完整 |
 | `npm ci` 报 `@esbuild/...` 平台不匹配 | 拷了 Windows 的 `node_modules`：`rm -rf node_modules && npm ci` |
 | `can't find crate for 'std'` | 拷了 Windows 的 `src-tauri/target`：`rm -rf src-tauri/target` 重编 |
-| `failed to bundle project: error running bundle_dmg.sh` | 上一次打包的磁盘映像没卸载：`hdiutil detach /Volumes/cuoti` 后重试；也检查磁盘剩余空间 |
+| `failed to bundle project: error running bundle_dmg.sh` | 新版 macOS 上 Tauri 自带脚本的 `grep` 正则报错（`bad regex '/dev/diskNs'`）。新脚本已改为只构建 `.app` 再用 `hdiutil` 手动出 DMG，正常不会再遇到；若手动用旧命令构建，先 `hdiutil detach /Volumes/cuoti` 并清掉挂载残留再试 |
 | App 打开即闪退（M 芯片） | 签名不完整：先 `xattr -dr com.apple.quarantine`，仍不行改用 `.dmg` 安装而不是直接拷贝 `.app` |
 | `ModuleNotFoundError` / `command not found: npx` | Node 没装好或 PATH 未生效，重开终端 |
 | 编译卡在 `Downloading crates ...` | 首次拉取依赖较慢，可配国内镜像：`~/.cargo/config.toml` 里 `replace-with = 'rsproxy-sparse'` |

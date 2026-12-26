@@ -54,15 +54,18 @@ const contentGeneratingAll = ref(false)
 const contentErrors = reactive<Record<number, string>>({})
 const titleEdited = ref(false)
 const subtitleEdited = ref(false)
+/** 默认同时导出两份：一份纯试题（不含答案）、一份带答案；ZIP 素材包不适用 */
+const exportTwoCopies = ref(true)
+const twoCopiesActive = computed(() => exportTwoCopies.value && format.value !== 'zip')
 
-/** 导出顺序：自定义（录入/拖拽）、题目 ID、题型、随机 */
-const orderMode = ref<QuestionOrderMode>('custom')
+/** 导出顺序：默认按题型分组（单选 → 多选 → 填空 → …），也可切自定义、题目 ID、随机 */
+const orderMode = ref<QuestionOrderMode>('type')
 /** 随机顺序快照：只在进入随机或选择集变化时更新，避免界面与导出各随机一次 */
 const randomIds = ref<number[]>([])
 const ORDER_MODES: { key: QuestionOrderMode; label: string }[] = [
+  { key: 'type', label: '按题型分组（默认）' },
   { key: 'custom', label: '自定义（拖拽排序）' },
   { key: 'id', label: '按题目 ID' },
-  { key: 'type', label: '按题型分组' },
   { key: 'random', label: '随机顺序' }
 ]
 
@@ -139,7 +142,7 @@ const orderHint = computed(() => {
     case 'id':
       return '按题目 ID 从小到大排列；题号、图片宽度与导出顺序都跟随列表。'
     case 'type':
-      return '按题型分组（单选 → 多选 → 填空 → …），同题型内保持原顺序。'
+      return '默认按题型分组（单选 → 多选 → 填空 → …），同题型内保持原顺序；无需手动调整，导出直接生效。'
     case 'random':
       return '随机顺序已固定，界面与导出完全一致；可点「重新随机」再洗一次。'
     default:
@@ -302,6 +305,8 @@ watch(
 )
 
 function toggleAnswers() {
+  // 两份模式下答案版由模式自动决定，这里不再切换
+  if (twoCopiesActive.value) return
   options.showAnswer = !options.showAnswer
   if (options.showAnswer) openMissingAnswers()
 }
@@ -381,6 +386,9 @@ async function doExport() {
     contentMissingOpen.value = true
     return
   }
+  if (twoCopiesActive.value && missingQuestions.value.length) {
+    toast(`${missingQuestions.value.length} 道题还没有参考答案，答案版会跳过这些题的答案`, 'warning', 4200)
+  }
   await runExport(selectedQuestions.value)
 }
 
@@ -389,45 +397,82 @@ async function runExport(list: Question[]) {
   exportingLabel.value = '正在生成排版…'
   await flushScales()
   try {
-    const finalOptions: ExportOptions = {
+    const baseName = options.fileName || options.title || '试卷'
+    const baseOptions: ExportOptions = {
       ...options,
       title: options.title || '试卷',
-      fileName: options.fileName || options.title || '试卷'
+      fileName: baseName
     }
-    await new Promise((resolve) => setTimeout(resolve, 60))
-    exportingLabel.value = '正在排版题目文档…'
-    const { blob, filename, warnings } = await exportQuestions(format.value, list, finalOptions, ({ done, total }) => {
-      exportingLabel.value = `正在排版第 ${Math.min(done + 1, total)}/${total} 题…`
-    })
-    let saved = false
-    if (isTauri()) {
-      exportingLabel.value = '请选择保存位置…'
-      const ext = filename.split('.').pop()?.toLowerCase() || 'docx'
-      const path = await save({
-        defaultPath: filename,
-        filters: [{ name: ext.toUpperCase(), extensions: [ext] }]
+    // 默认导出两份：试题版不含答案，答案版附参考答案。ZIP 素材包按原设置导一份
+    const variants = twoCopiesActive.value
+      ? [
+          { label: '试题版', suffix: '试题版', showAnswer: false },
+          { label: '答案版', suffix: '答案版', showAnswer: true }
+        ]
+      : [{ label: '', suffix: '', showAnswer: options.showAnswer }]
+    const savedFiles: string[] = []
+    const warnings: string[] = []
+    let recorded = false
+
+    for (const variant of variants) {
+      const finalOptions: ExportOptions = {
+        ...baseOptions,
+        showAnswer: variant.showAnswer,
+        fileName: variant.suffix ? `${baseName}-${variant.suffix}` : baseName
+      }
+      exportingLabel.value = variant.label ? `正在生成${variant.label}…` : '正在生成排版…'
+      await new Promise((resolve) => setTimeout(resolve, 60))
+      const prefix = variant.label ? `${variant.label}：` : ''
+      const result = await exportQuestions(format.value, list, finalOptions, ({ done, total }) => {
+        exportingLabel.value = `${prefix}正在排版第 ${Math.min(done + 1, total)}/${total} 题…`
       })
-      if (!path) return
-      exportingLabel.value = '正在写入文件…'
-      await writeFileAt(path, await blobToBase64(blob))
-      saved = true
-      toast(`已导出到：${path}（已生成重做单，做完后可按题号登记掌握度）`, 'success', 5200)
-    } else {
-      exportingLabel.value = '正在写入文件…'
-      downloadBlob(blob, filename)
-      saved = true
-      toast(`已导出「${filename}」（已生成重做单，做完后可按题号登记掌握度）`, 'success', 4600)
+      warnings.push(...result.warnings)
+
+      let saved = false
+      if (isTauri()) {
+        exportingLabel.value = variant.label ? `请选择${variant.label}的保存位置…` : '请选择保存位置…'
+        const ext = result.filename.split('.').pop()?.toLowerCase() || 'docx'
+        const path = await save({
+          defaultPath: result.filename,
+          filters: [{ name: ext.toUpperCase(), extensions: [ext] }]
+        })
+        if (!path) break // 用户取消：终止后续导出（第一份就取消则两份都不导）
+        exportingLabel.value = '正在写入文件…'
+        await writeFileAt(path, await blobToBase64(result.blob))
+        saved = true
+        savedFiles.push(path)
+      } else {
+        exportingLabel.value = '正在写入文件…'
+        downloadBlob(result.blob, result.filename)
+        saved = true
+        savedFiles.push(result.filename)
+        // 两次下载间隔一点，降低浏览器拦截连续下载的概率
+        if (variants.length > 1) await new Promise((resolve) => setTimeout(resolve, 300))
+      }
+
+      // 重做单只在第一份保存成功后创建一次
+      if (saved && !recorded) {
+        recorded = true
+        const studentIds = new Set(list.map((q) => q.student_id).filter((id): id is number => id != null))
+        const recordStudentId = studentIds.size === 1 ? Array.from(studentIds)[0] : ui.activeStudentId ?? null
+        const record = await createExportRecord({
+          questionIds: list.map((q) => q.id),
+          title: finalOptions.title,
+          studentId: recordStudentId,
+          format: format.value
+        })
+        ui.practiceSessionId = record.id
+      }
     }
-    if (saved) {
-      const studentIds = new Set(list.map((q) => q.student_id).filter((id): id is number => id != null))
-      const recordStudentId = studentIds.size === 1 ? Array.from(studentIds)[0] : ui.activeStudentId ?? null
-      const record = await createExportRecord({
-        questionIds: list.map((q) => q.id),
-        title: finalOptions.title,
-        studentId: recordStudentId,
-        format: format.value
-      })
-      ui.practiceSessionId = record.id
+
+    if (savedFiles.length === 2) {
+      toast('已导出两份（试题版 + 答案版），已生成重做单，做完后可按题号登记掌握度', 'success', 5200)
+    } else if (savedFiles.length === 1) {
+      if (isTauri()) {
+        toast(`已导出到：${savedFiles[0]}（已生成重做单，做完后可按题号登记掌握度）`, 'success', 5200)
+      } else {
+        toast(`已导出「${savedFiles[0]}」（已生成重做单，做完后可按题号登记掌握度）`, 'success', 4600)
+      }
     }
     if (warnings.length) {
       const detail = warnings.slice(0, 2).join('；')
@@ -706,12 +751,26 @@ function setContentMode(mode: 'auto' | 'image') {
 
       <div class="switch-row">
         <div>
-          包含参考答案
+          同时导出两份
           <div class="hint" style="margin-top: 2px">
-            {{ format === 'zip' ? '答案写入题目清单' : '答案显示在每题下方' }}
+            {{ format === 'zip' ? 'ZIP 为原图素材包，不适用双份导出' : '自动生成「试题版（无答案）」与「答案版」各一份' }}
           </div>
         </div>
-        <button class="switch" :class="{ on: options.showAnswer }" @click="toggleAnswers()" />
+        <button
+          class="switch"
+          :class="{ on: twoCopiesActive }"
+          :disabled="format === 'zip'"
+          @click="exportTwoCopies = !exportTwoCopies"
+        />
+      </div>
+      <div class="switch-row">
+        <div>
+          包含参考答案
+          <div class="hint" style="margin-top: 2px">
+            {{ format === 'zip' ? '答案写入题目清单' : twoCopiesActive ? '两份模式自动生成答案版' : '答案显示在每题下方' }}
+          </div>
+        </div>
+        <button class="switch" :class="{ on: options.showAnswer }" :disabled="twoCopiesActive" @click="toggleAnswers()" />
       </div>
       <div class="switch-row">
         <div>每题独立一页</div>
@@ -752,7 +811,7 @@ function setContentMode(mode: 'auto' | 'image') {
       <button class="btn btn-primary btn-lg" style="width: 100%; margin-top: 4px" :disabled="!selectedQuestions.length || exporting" @click="doExport">
         <Loader2 v-if="exporting" :size="16" class="spin" />
         <Download v-else :size="16" />
-        {{ exporting ? '正在导出…' : `导出 ${selectedQuestions.length} 道题` }}
+        {{ exporting ? '正在导出…' : twoCopiesActive ? `导出两份（试题+答案）· ${selectedQuestions.length} 道题` : `导出 ${selectedQuestions.length} 道题` }}
       </button>
       <div v-if="exporting" class="hint" style="text-align: center; margin-top: 8px">{{ exportingLabel }}</div>
 
@@ -778,6 +837,9 @@ function setContentMode(mode: 'auto' | 'image') {
         </template>
         <template v-else>
           导出说明：PDF / Word / PPT 按「题目文档」的结构化内容重新排版，ZIP 始终导出题目原图。未识别的图片题按原图尺寸或右侧「宽」比例导出；想全部出原图可直接选「原图导出」。
+        </template>
+        <template v-if="twoCopiesActive">
+          默认同时导出两份文件：<strong>试题版</strong>不含答案，<strong>答案版</strong>在每题下方附参考答案，文件名自动加「-试题版」「-答案版」后缀。
         </template>
         点击导出会弹出保存位置选择窗口；导出完成后将自动生成一份重做单，方便后续按题号登记掌握情况。
       </div>

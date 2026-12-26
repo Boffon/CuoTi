@@ -369,20 +369,47 @@ export interface ExportOptions {
   contentMode?: 'auto' | 'image'
 }
 
-export const GRADES = [
-  '一年级',
-  '二年级',
-  '三年级',
-  '四年级',
-  '五年级',
-  '六年级',
-  '七年级',
-  '八年级',
-  '九年级',
-  '高一',
-  '高二',
-  '高三'
+/**
+ * 年级选项：区分上/下学期（同一学年两个学期分开统计，便于按学期筛选与对比）。
+ * 分组只影响下拉展示顺序（小学 → 初中 → 高中），值本身是扁平字符串。
+ */
+export const GRADE_GROUPS: { label: string; options: string[] }[] = [
+  {
+    label: '小学',
+    options: [
+      '一年级上', '一年级下',
+      '二年级上', '二年级下',
+      '三年级上', '三年级下',
+      '四年级上', '四年级下',
+      '五年级上', '五年级下',
+      '六年级上', '六年级下'
+    ]
+  },
+  {
+    label: '初中',
+    options: ['七年级上', '七年级下', '八年级上', '八年级下', '九年级上', '九年级下']
+  },
+  {
+    label: '高中',
+    options: ['高一上', '高一下', '高二上', '高二下', '高三上', '高三下']
+  }
 ]
+
+export const GRADES = GRADE_GROUPS.flatMap((group) => group.options)
+
+/**
+ * 年级排序权重：精确匹配优先；旧数据里不带学期的值（如「高一」「九年级」）
+ * 归到对应年级的首位，不会因为不在新列表里就被甩到最后。
+ */
+export function gradeRank(grade: string): number {
+  const value = (grade ?? '').trim()
+  if (!value) return GRADES.length
+  const exact = GRADES.indexOf(value)
+  if (exact !== -1) return exact
+  const base = value.replace(/(上|下)学期?$/, '')
+  const index = GRADES.findIndex((item) => item.startsWith(base))
+  return index === -1 ? GRADES.length : index
+}
 export const QUESTION_TYPES = ['单选题', '多选题', '填空题', '判断题', '解答题', '计算题', '实验题', '阅读理解', '作文题', '其他']
 
 /**

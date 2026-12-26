@@ -3,8 +3,8 @@
 #
 # 用法（在 Mac 上，项目目录内）：
 #   chmod +x build-mac.sh
-#   ./build-mac.sh              # 只出 M 芯片（arm64）包，体积小
-#   ./build-mac.sh universal    # 出 Intel + M 芯片通用包，体积翻倍、编译更久
+#   ./build-mac.sh              # M 系列芯片（arm64）原生包，体积小（推荐）
+#   ./build-mac.sh universal    # Intel + M 芯片通用包，体积翻倍、编译更久
 #
 # 前置条件（只需一次）：
 #   1. Xcode Command Line Tools  -> xcode-select --install
@@ -78,28 +78,43 @@ if ! npm ci; then
 fi
 
 # ---------- 目标架构 ----------
+FINAL_ARCH=""
 if [ "$MODE" = "universal" ]; then
   TARGET="universal-apple-darwin"
+  FINAL_ARCH="x86_64 + arm64"
   info "==> 添加交叉编译目标（Intel + Apple Silicon）"
   rustup target add aarch64-apple-darwin x86_64-apple-darwin
 else
   TARGET="aarch64-apple-darwin"
+  FINAL_ARCH="arm64"
   info "==> 添加 Apple Silicon 编译目标"
   rustup target add aarch64-apple-darwin
 fi
 
 # ---------- 构建 ----------
-info "==> 编译 Rust 并打包（首次约 10~20 分钟，之后增量 1~3 分钟）"
-npx tauri build --target "$TARGET" --bundles app,dmg
+# 只构建 .app；DMG 在下方用 hdiutil 生成（Tauri 自带的 bundle_dmg.sh 在新版 macOS 上
+# 会因 grep 正则报 “brackets ([ ]) not balanced” 中断，导致拿不到 DMG）。
+info "==> 编译 Rust 并打包 .app（首次约 10~20 分钟，之后增量 1~3 分钟）"
+npx tauri build --target "$TARGET" --bundles app
 
 OUT="src-tauri/target/$TARGET/release/bundle"
 APP_PATH="$(ls -d "$OUT"/macos/*.app 2>/dev/null | head -1 || true)"
-DMG_PATH="$(ls "$OUT"/dmg/*.dmg 2>/dev/null | head -1 || true)"
+if [ -z "$APP_PATH" ]; then
+  red "没有找到构建产物 .app，请查看上面的编译日志"
+  exit 1
+fi
 
-# ---------- 本地 ad-hoc 签名 ----------
-# 没有 Apple Developer 证书时，Tauri 本身会用 "-"（ad-hoc）签名；这里再补一次，
-# 避免个别情况下 .app 因签名不完整在 M 芯片上直接闪退。
-if [ -n "$APP_PATH" ]; then
+# ---------- 签名 ----------
+# 配置了 Developer ID 时，Tauri 已在构建阶段完成正式签名与（按环境变量）公证，此处不再覆盖；
+# 没有证书时补一次 ad-hoc 签名，避免 .app 因签名不完整在 M 系列芯片上直接闪退。
+if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+  info "==> 已配置 Developer ID，保留 Tauri 的正式签名"
+  if codesign --verify --deep --strict "$APP_PATH" >/dev/null 2>&1; then
+    grn "签名校验通过"
+  else
+    ylw "签名校验未通过，请检查证书与钥匙串权限"
+  fi
+else
   info "==> ad-hoc 签名并校验 $APP_PATH"
   codesign --force --deep --sign - "$APP_PATH" >/dev/null 2>&1 || ylw "ad-hoc 签名失败（仍可分发，但可能触发 Gatekeeper）"
   if codesign --verify --deep --strict "$APP_PATH" >/dev/null 2>&1; then
@@ -107,26 +122,59 @@ if [ -n "$APP_PATH" ]; then
   else
     ylw "签名校验未通过，安装后按下方提示清除隔离属性"
   fi
-  xattr -cr "$APP_PATH" 2>/dev/null || true
 fi
+xattr -cr "$APP_PATH" 2>/dev/null || true
+
+# ---------- 生成 DMG ----------
+VERSION="$(node -p "require('./package.json').version")"
+if [ "$MODE" = "universal" ]; then
+  ARCH_SUFFIX="universal"
+else
+  ARCH_SUFFIX="aarch64"
+fi
+DMG_DIR="$OUT/dmg"
+DMG_PATH="$DMG_DIR/cuoti_${VERSION}_${ARCH_SUFFIX}.dmg"
+info "==> 生成 DMG 安装包（${FINAL_ARCH}）"
+STAGE="$(mktemp -d)"
+cp -R "$APP_PATH" "$STAGE/"
+ln -s /Applications "$STAGE/Applications"
+cat > "$STAGE/安装说明.txt" <<'TXT'
+知错 · 一对一错题本（macOS）
+
+安装方法：
+1. 把 cuoti.app 拖到左侧的 Applications（应用程序）文件夹。
+2. 首次打开若提示“无法验证开发者 / 无法打开”：
+   · 打开「系统设置 → 隐私与安全性」，在底部“安全性”处点「仍要打开」；
+   · 或打开「终端」，执行：
+     xattr -dr com.apple.quarantine /Applications/cuoti.app
+   然后再从「应用程序」里打开。
+
+说明：本安装包为 Apple Silicon（M 系列芯片）原生版本，已完成 ad-hoc 签名；
+      因未使用 Apple Developer 证书公证，系统首次打开前会要求手动确认。
+TXT
+mkdir -p "$DMG_DIR"
+rm -f "$DMG_PATH"
+hdiutil create -volname "知错 ${VERSION}" -srcfolder "$STAGE" -ov -format UDZO -fs HFS+ "$DMG_PATH" >/dev/null
+rm -rf "$STAGE"
 
 # ---------- 结果 ----------
 echo
-grn "==> 构建完成（目标：$TARGET）"
-[ -n "$DMG_PATH" ] && ls -lh "$DMG_PATH"
-[ -n "$APP_PATH" ] && du -sh "$APP_PATH"
+grn "==> 构建完成（目标：$TARGET，架构：${FINAL_ARCH}）"
+ls -lh "$DMG_PATH"
+du -sh "$APP_PATH"
 
 cat <<EOF
 
 产物位置：
-  .app  -> ${APP_PATH:-$OUT/macos/}
-  .dmg  -> ${DMG_PATH:-$OUT/dmg/}
+  .app  -> ${APP_PATH}
+  .dmg  -> ${DMG_PATH}
 
 安装：
-  1. 双击 .dmg，把「知错」拖进「应用程序」；
-  2. 未做 Apple 公证，首次打开可能被 Gatekeeper 拦，任选其一：
-       · 右键点 App ->「打开」-> 再点「打开」
+  1. 双击 .dmg，把「cuoti.app」拖进「应用程序」（DMG 里也附了 安装说明.txt）；
+  2. 未做 Apple 公证，首次打开会被 Gatekeeper 拦，任选其一：
+       · macOS 15 及以上：「系统设置 → 隐私与安全性」底部点「仍要打开」
        · 或终端执行：xattr -dr com.apple.quarantine /Applications/cuoti.app
+  3. 本包为 ${FINAL_ARCH} 架构，M 系列芯片（M1/M2/M3/M4）可直接运行。
 
 想做成下载即开、无需提示的正式包，需要 Apple Developer 账号（99 美元/年）：
   在 https://developer.apple.com 生成 Developer ID Application 证书并导入钥匙串，

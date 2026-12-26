@@ -5,6 +5,7 @@ import { disposePaperSource, isDocxFile, openDocumentFile, type OpenedDocument }
 import { createPaper, createStudent, deletePaper, state, syncStudentOfPaper, ui, updatePaper } from '../store'
 import { toast } from '../composables/toast'
 import AppModal from '../components/AppModal.vue'
+import GradeSelect from '../components/GradeSelect.vue'
 import QuickShotDialog from '../components/QuickShotDialog.vue'
 import { subjectName } from '../utils/label'
 import { PAPER_KINDS, paperKindLabel, type Paper, type PaperKind } from '../types'
@@ -50,7 +51,7 @@ const editForm = reactive({
   note: ''
 })
 
-const newStudent = reactive({ name: '', grade: '', school: '' })
+const newStudent = reactive({ name: '', grade: '九年级上', school: '' })
 
 /** 截图速存题：未关联任何试卷 */
 const quickCount = computed(() => state.questions.filter((q) => q.paper_id == null).length)
@@ -186,7 +187,7 @@ async function addStudent() {
   }
   const student = await createStudent({
     name: newStudent.name,
-    grade: newStudent.grade || '九年级',
+    grade: newStudent.grade || '九年级上',
     school: newStudent.school
   })
   form.studentId = student.id
@@ -369,7 +370,7 @@ function scoreText(paper: Paper): string {
             <div class="row-3">
               <div class="field">
                 <label class="label">年级</label>
-                <input v-model="form.grade" class="input" placeholder="例如：九年级" />
+                <GradeSelect v-model="form.grade" class="select" allow-empty empty-label="未设置年级" />
               </div>
               <div class="field">
                 <label class="label">得分</label>
@@ -457,7 +458,7 @@ function scoreText(paper: Paper): string {
       <div class="row-2">
         <div class="field">
           <label class="label">年级</label>
-          <input v-model="newStudent.grade" class="input" placeholder="例如：九年级" />
+          <GradeSelect v-model="newStudent.grade" class="select" />
         </div>
         <div class="field">
           <label class="label">学校</label>
@@ -521,7 +522,7 @@ function scoreText(paper: Paper): string {
         </div>
         <div class="field">
           <label class="label">年级</label>
-          <input v-model="editForm.grade" class="input" placeholder="例如：九年级" />
+          <GradeSelect v-model="editForm.grade" class="select" allow-empty empty-label="未设置年级" />
         </div>
       </div>
       <div class="row-2">

@@ -2,11 +2,12 @@
 import { computed, reactive, ref } from 'vue'
 import { Archive, ArrowRight, CheckCircle2, FileDown, Pencil, Plus, Trash2, Users } from 'lucide-vue-next'
 import AppModal from '../components/AppModal.vue'
+import GradeSelect from '../components/GradeSelect.vue'
 import LayoutSwitch from '../components/LayoutSwitch.vue'
 import { useGridLayout } from '../composables/useGridLayout'
 import { createStudent, deleteStudent, pendingQuestionsOfStudent, setActiveStudent, setLayoutCols, state, ui, updateStudent, visibleStudents } from '../store'
 import { toast } from '../composables/toast'
-import { GRADES, type LayoutCols, type Student } from '../types'
+import type { LayoutCols, Student } from '../types'
 
 const students = computed(() => visibleStudents())
 const archived = computed(() => state.students.filter((s) => s.archived))
@@ -26,7 +27,7 @@ const pendingDelete = ref<Student | null>(null)
 
 const form = reactive({
   name: '',
-  grade: '九年级',
+  grade: '九年级上',
   school: '',
   subjects: '' as string,
   guardian: '',
@@ -68,7 +69,7 @@ const unassigned = computed(() => state.questions.filter((q) => q.student_id == 
 function openCreate() {
   editing.value = null
   form.name = ''
-  form.grade = '九年级'
+  form.grade = '九年级上'
   form.school = ''
   form.subjects = ''
   form.guardian = ''
@@ -269,9 +270,7 @@ function percent(part: number, total: number): string {
         </div>
         <div class="field">
           <label class="label">年级</label>
-          <select v-model="form.grade" class="select">
-            <option v-for="g in GRADES" :key="g" :value="g">{{ g }}</option>
-          </select>
+          <GradeSelect v-model="form.grade" class="select" />
         </div>
       </div>
       <div class="row-2">

@@ -30,6 +30,8 @@ import type { Student } from './types'
 import logoUrl from './assets/logo.png'
 
 const desktop = isTauri()
+/** 当前软件版本号：构建时从 package.json 注入 */
+const appVersion = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : ''
 const bootError = ref('')
 const views = {
   students: StudentsView,
@@ -193,7 +195,10 @@ onMounted(async () => {
       <div class="brand">
         <img class="brand-mark" :src="logoUrl" alt="知错" />
         <div class="brand-text">
-          <div class="brand-name">知错</div>
+          <div class="brand-name">
+            <span>知错</span>
+            <span v-if="appVersion" class="brand-version" :title="`当前版本 v${appVersion}`">v{{ appVersion }}</span>
+          </div>
           <div class="brand-sub">一对一错题本</div>
         </div>
       </div>
@@ -341,10 +346,25 @@ onMounted(async () => {
   min-width: 0;
 }
 .brand-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-size: 15px;
   font-weight: 700;
   letter-spacing: -0.2px;
   line-height: 1.2;
+}
+.brand-version {
+  padding: 1px 5px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: #f4f5fb;
+  color: var(--text-3);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0;
+  line-height: 1.5;
+  white-space: nowrap;
 }
 .brand-sub {
   font-size: 10.5px;
