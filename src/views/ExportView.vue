@@ -31,12 +31,13 @@ import { createExportRecord, paperOf, pendingQuestionsOfStudent, state, ui, upda
 import { hasContentDoc, recognizeQuestionLayout } from '../utils/layout'
 import { hasAnswerContent } from '../utils/answer'
 import { buildLayoutImage } from '../utils/layoutImage'
+import { ensureQuestionImages } from '../utils/questionImages'
 import { todayKey } from '../utils/practice'
 import { toast } from '../composables/toast'
 import AppModal from '../components/AppModal.vue'
 import ExportCheckinPanel from '../components/ExportCheckinPanel.vue'
 import ImageSizeControl from '../components/ImageSizeControl.vue'
-import { orderQuestions, shuffledIds, type QuestionOrderMode } from '../utils/questionOrder'
+import { normalizeExportTypeOrder, orderQuestions, shuffledIds, type QuestionOrderMode } from '../utils/questionOrder'
 import type { ExportOptions, Question } from '../types'
 
 /** 默认导出 Word（公式为原生 OMML，避免 PDF 偶发丢公式） */
@@ -58,8 +59,10 @@ const subtitleEdited = ref(false)
 const exportTwoCopies = ref(true)
 const twoCopiesActive = computed(() => exportTwoCopies.value && format.value !== 'zip')
 
-/** 导出顺序：默认按题型分组（单选 → 多选 → 填空 → …），也可切自定义、题目 ID、随机 */
+/** 导出顺序：默认按题型分组（顺序取设置里的默认题型顺序，缺省为 单选 → 多选 → 填空 → 实验 → 计算 → …），也可切自定义、题目 ID、随机 */
 const orderMode = ref<QuestionOrderMode>('type')
+/** 默认题型顺序：用户在「设置 → 导出默认题型顺序」保存后立即生效；未自定义时用系统默认 */
+const exportTypeOrder = computed(() => normalizeExportTypeOrder(state.settings.exportTypeOrder))
 /** 随机顺序快照：只在进入随机或选择集变化时更新，避免界面与导出各随机一次 */
 const randomIds = ref<number[]>([])
 const ORDER_MODES: { key: QuestionOrderMode; label: string }[] = [
@@ -74,7 +77,8 @@ const options = reactive<ExportOptions>({
   subtitle: '',
   showAnswer: false,
   onePerPage: false,
-  showNumber: false,
+  // 默认每题带题号（PDF / Word / PPT 均按题号输出；仍可在下方开关关闭）
+  showNumber: true,
   pageSize: 'a4',
   margin: 18,
   scale: 1,
@@ -134,7 +138,7 @@ watch(selectionKey, () => {
  * 导出器接收的就是这个数组，因此不存在「界面显示一套、文件里另一套」。
  */
 const selectedQuestions = computed(() =>
-  orderQuestions(baseSelectedQuestions.value, orderMode.value, randomIds.value)
+  orderQuestions(baseSelectedQuestions.value, orderMode.value, randomIds.value, exportTypeOrder.value)
 )
 
 const orderHint = computed(() => {
@@ -142,7 +146,7 @@ const orderHint = computed(() => {
     case 'id':
       return '按题目 ID 从小到大排列；题号、图片宽度与导出顺序都跟随列表。'
     case 'type':
-      return '默认按题型分组（单选 → 多选 → 填空 → …），同题型内保持原顺序；无需手动调整，导出直接生效。'
+      return `按题型分组，默认顺序：${exportTypeOrder.value.join(' → ')}；同题型内保持原顺序，可在「设置 → 导出默认题型顺序」调整。`
     case 'random':
       return '随机顺序已固定，界面与导出完全一致；可点「重新随机」再洗一次。'
     default:
@@ -396,6 +400,7 @@ async function runExport(list: Question[]) {
   exporting.value = true
   exportingLabel.value = '正在生成排版…'
   await flushScales()
+  await ensureQuestionImages(list)
   try {
     const baseName = options.fileName || options.title || '试卷'
     const baseOptions: ExportOptions = {
@@ -778,8 +783,8 @@ function setContentMode(mode: 'auto' | 'image') {
       </div>
       <div class="switch-row">
         <div>
-          新加题目编号
-          <div class="hint" style="margin-top: 2px">题目无编号可勾选</div>
+          显示题号
+          <div class="hint" style="margin-top: 2px">默认开启，每题前标注题号（1. 2. 3. …）</div>
         </div>
         <button class="switch" :class="{ on: options.showNumber }" @click="options.showNumber = !options.showNumber" />
       </div>
@@ -930,473 +935,4 @@ function setContentMode(mode: 'auto' | 'image') {
   </AppModal>
 </template>
 
-<style scoped>
-.export-page {
-  flex-direction: column;
-}
-.export-subnav {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 16px;
-  background: #fff;
-  border-bottom: 1px solid var(--border);
-  flex-shrink: 0;
-  flex-wrap: wrap;
-}
-.subnav-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 32px;
-  padding: 0 12px;
-  border-radius: 8px;
-  border: 1px solid transparent;
-  background: transparent;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text-2);
-  cursor: pointer;
-  transition: all 0.14s;
-}
-.subnav-tab:hover {
-  background: #f4f6fc;
-  color: var(--text);
-}
-.subnav-tab.active {
-  background: #eef1ff;
-  border-color: #d6ddfb;
-  color: #4338ca;
-}
-.subnav-badge {
-  font-size: 11px;
-  font-weight: 600;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: rgba(67, 56, 202, 0.1);
-  color: #4338ca;
-}
-.subnav-badge.is-warn {
-  background: #fff4ed;
-  color: #c2410c;
-  border: 1px solid #fed7aa;
-}
-.export-body {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  overflow: hidden;
-}
-.export-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-.export-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 16px;
-  background: #fff;
-  border-bottom: 1px solid var(--border);
-  flex-wrap: wrap;
-}
-.library-panel {
-  border-bottom: 1px solid var(--border);
-  background: #fbfcff;
-  padding: 12px 16px;
-  max-height: 260px;
-  overflow: auto;
-}
-.library-grid {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 10px;
-}
-.library-item {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  background: #fff;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 6px 9px;
-}
-.library-item img {
-  width: 40px;
-  height: 44px;
-  object-fit: cover;
-  object-position: top;
-  border-radius: 4px;
-  border: 1px solid var(--border);
-  flex-shrink: 0;
-}
-.library-text {
-  font-size: 12px;
-  color: var(--text-2);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.selected-area {
-  flex: 1;
-  overflow: auto;
-  padding: 14px 18px 28px;
-  display: flex;
-  flex-direction: column;
-}
-.selected-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 10px;
-  padding: 0 2px;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-.head-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-}
-.row-size {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-  cursor: default;
-}
-.size-cap {
-  font-size: 10.5px;
-  color: var(--text-3);
-  flex-shrink: 0;
-}
-.row-size.is-skipped {
-  font-size: 10.5px;
-  color: var(--text-3);
-  background: #f7f8fc;
-  border: 1px dashed #e2e5f0;
-  border-radius: 6px;
-  padding: 2px 6px;
-  white-space: nowrap;
-}
-.order-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.order-row .select {
-  flex: 1;
-  min-width: 0;
-}
-.order-preview {
-  margin-top: 6px;
-  padding: 5px 8px;
-  border: 1px dashed #dcd9fb;
-  border-radius: 6px;
-  background: #f8f7ff;
-  color: #4338ca;
-  font-family: ui-monospace, Menlo, Consolas, monospace;
-  font-size: 10.5px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.selected-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.selected-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  background: #fff;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 8px;
-  transition: box-shadow 0.15s, border 0.15s, opacity 0.15s;
-}
-.selected-row:hover {
-  border-color: #c9cdf5;
-  box-shadow: 0 3px 12px rgba(22, 28, 45, 0.06);
-}
-.selected-row.dragging {
-  opacity: 0.45;
-}
-.drag-handle {
-  color: #b9c0cf;
-  cursor: grab;
-  display: grid;
-  place-items: center;
-  padding: 2px;
-}
-.order-badge {
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-  background: var(--accent-soft);
-  color: var(--accent-dark);
-  font-size: 11.5px;
-  font-weight: 700;
-  display: grid;
-  place-items: center;
-  flex-shrink: 0;
-}
-.thumb {
-  width: 48px;
-  height: 54px;
-  border-radius: 5px;
-  overflow: hidden;
-  background: #f5f6fb;
-  border: 1px solid var(--border);
-  flex-shrink: 0;
-}
-.thumb img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  object-position: top;
-}
-.row-text {
-  font-size: 12.5px;
-  color: var(--text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.row-meta {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  margin-top: 4px;
-  flex-wrap: wrap;
-}
-.row-actions {
-  display: flex;
-  gap: 0;
-  opacity: 0.5;
-  transition: opacity 0.15s;
-}
-.selected-row:hover .row-actions {
-  opacity: 1;
-}
-.format-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.format-card {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  text-align: left;
-  border: 1px solid var(--border);
-  background: #fff;
-  border-radius: 9px;
-  padding: 9px 10px;
-  transition: all 0.15s;
-}
-.format-card:hover {
-  border-color: #c9cdf5;
-  background: #fafbff;
-}
-.format-card.active {
-  border-color: #8b84f2;
-  background: #f6f5ff;
-  box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.1);
-}
-.format-icon {
-  width: 30px;
-  height: 30px;
-  border-radius: 7px;
-  background: #f1f3fa;
-  color: #5a6478;
-  display: grid;
-  place-items: center;
-  flex-shrink: 0;
-}
-.format-card.active .format-icon {
-  background: #e6e4ff;
-  color: #4f46e5;
-}
-.format-title {
-  font-size: 12.5px;
-  font-weight: 600;
-}
-.format-desc {
-  font-size: 11px;
-  color: var(--text-3);
-  margin-top: 2px;
-  line-height: 1.45;
-}
-.format-check {
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  background: var(--accent);
-  color: #fff;
-  display: grid;
-  place-items: center;
-  flex-shrink: 0;
-}
-.export-warning {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 10px;
-  padding: 8px 10px;
-  background: var(--warning-soft);
-  border: 1px solid #f2dfba;
-  border-radius: 8px;
-  font-size: 11.5px;
-  color: #92400e;
-}
-.export-warning.is-info {
-  background: #eef2ff;
-  border-color: #dcd9fb;
-  color: #4338ca;
-}
-/* 题目内容二选一：与格式卡同款风格，尺寸更紧凑 */
-.mode-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.mode-card {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  text-align: left;
-  border: 1px solid var(--border);
-  background: #fff;
-  border-radius: 9px;
-  padding: 7px 9px;
-  transition: all 0.15s;
-}
-.mode-card:hover {
-  border-color: #c9cdf5;
-  background: #fafbff;
-}
-.mode-card.active {
-  border-color: #8b84f2;
-  background: #f6f5ff;
-  box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.1);
-}
-.mode-icon {
-  width: 26px;
-  height: 26px;
-  border-radius: 6px;
-  background: #f1f3fa;
-  color: #5a6478;
-  display: grid;
-  place-items: center;
-  flex-shrink: 0;
-}
-.mode-card.active .mode-icon {
-  background: #e6e4ff;
-  color: #4f46e5;
-}
-.mode-title {
-  font-size: 12px;
-  font-weight: 600;
-}
-.mode-desc {
-  font-size: 10.5px;
-  color: var(--text-3);
-  margin-top: 1px;
-  line-height: 1.4;
-}
-.search-box {
-  position: relative;
-}
-.spin {
-  animation: spin 0.8s linear infinite;
-}
-.missing-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  max-height: 56vh;
-  overflow: auto;
-  padding-right: 2px;
-}
-.missing-row {
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 10px;
-  background: #fff;
-}
-.missing-head {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  margin-bottom: 8px;
-}
-.missing-thumb {
-  width: 48px;
-  height: 54px;
-  border-radius: 5px;
-  overflow: hidden;
-  background: #f5f6fb;
-  border: 1px solid var(--border);
-  flex-shrink: 0;
-  padding: 0;
-  cursor: zoom-in;
-}
-.missing-thumb img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  object-position: top;
-}
-.missing-text {
-  font-size: 12.5px;
-  color: var(--text);
-  line-height: 1.6;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-.missing-preview {
-  display: block;
-  width: 100%;
-  max-height: 320px;
-  object-fit: contain;
-  margin-bottom: 8px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: #f8f9fc;
-}
-.content-missing-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 10px;
-}
-.content-missing-empty {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 14px;
-  border: 1px solid #bbf7d0;
-  border-radius: 10px;
-  background: #ecfdf5;
-  color: #166534;
-  font-size: 12.5px;
-}
-.content-missing-error {
-  margin-top: 4px;
-  color: #b91c1c;
-  font-size: 11px;
-  line-height: 1.5;
-  word-break: break-word;
-}
-</style>
+<style scoped src="./ExportView.css"></style>

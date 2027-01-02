@@ -19,15 +19,13 @@ export const SYNC_STORE_LABELS: Record<SyncStore, string> = {
  */
 export type SyncRow = { uid: string } & Record<string, any>
 
-/** 参与同步的设置项：只挑「同一个人沿用同一套复习节奏」的字段 */
-export interface SyncSettingsBlob {
-  lessonIntervalDays?: number
-  reviewLessonSteps?: number[]
-}
-
 export interface SyncSnapshot {
   format: 'cuoti-sync'
-  version: 1
+  /**
+   * 2：题目图片不再内联（旧版整份快照 70MB 的根源），改为随快照单独存放的资源文件；
+   * 解析器仍能读取旧版 v1 快照并在合并时自动迁移（见 snapshot.ts / assets.ts）。
+   */
+  version: 2
   /** 生成快照的设备，仅用于溯源与冲突提示 */
   deviceId: string
   createdAt: string
@@ -38,7 +36,6 @@ export interface SyncSnapshot {
   questions: SyncRow[]
   sessions: SyncRow[]
   attempts: SyncRow[]
-  settings: SyncSettingsBlob | null
 }
 
 /** 上次同步完成时的逐行哈希；三个版本（本地/远端/基线）比对全靠它 */
@@ -50,7 +47,7 @@ export interface SyncBaseline {
 }
 
 export interface SyncConflict {
-  store: SyncStore | 'settings'
+  store: SyncStore
   uid: string
   label: string
   /** local-wins：保留本地（默认）；remote-revived：本地删了但远端改过，恢复远端 */
@@ -70,7 +67,6 @@ export interface SyncReport {
 export interface SyncMutations {
   upserts: { store: SyncStore; row: SyncRow }[]
   deletes: { store: SyncStore; uid: string }[]
-  settings: SyncSettingsBlob | null
 }
 
 export interface SyncPlan {
@@ -87,7 +83,6 @@ export interface SyncLocalData {
   questions: Question[]
   sessions: PracticeSession[]
   attempts: Attempt[]
-  settings: SyncSettingsBlob
 }
 
 export interface SyncPort {
@@ -97,6 +92,10 @@ export interface SyncPort {
   apply(plan: SyncPlan): Promise<void>
   readBaseline(): Promise<SyncBaseline | null>
   writeBaseline(baseline: SyncBaseline): Promise<void>
+  /** 读取一张外置题目图片（dataURL）；本地没有返回 null */
+  readAsset(ref: string): Promise<string | null>
+  /** 写入一张外置题目图片（dataURL）；本地已有可跳过 */
+  writeAsset(ref: string, dataUrl: string): Promise<void>
 }
 
 export interface WebdavResponse {

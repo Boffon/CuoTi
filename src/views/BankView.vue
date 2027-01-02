@@ -19,6 +19,7 @@ import {
   Star,
   Tag,
   Trash2,
+  UserPlus,
   X
 } from 'lucide-vue-next'
 import AppModal from '../components/AppModal.vue'
@@ -36,14 +37,18 @@ import {
   deleteQuestion,
   paperOf,
   quickIndexOf,
+  questionOriginOf,
   removePendingAnswer,
   setLayoutCols,
+  shareQuestionToStudents,
+  studentOwnsQuestion,
   setQuestionMastery,
   setQuestionsMastery,
   state,
   ui,
   updateQuestion,
-  type PendingAnswer
+  type PendingAnswer,
+  type ShareQuestionResult
 } from '../store'
 import { toast } from '../composables/toast'
 import { analyzeQuestion, recommendKnowledge } from '../utils/ai'
@@ -57,31 +62,47 @@ import {
 import { buildLayoutImage, cropRegionsImage } from '../utils/layoutImage'
 import { requestStopBatchRecognition, startBatchRecognition } from '../utils/batchRecognition'
 import { normalizeRecognizedDoc } from '../utils/reflow'
+import { escapeHtml, renderMathSnippet } from '../utils/mathText'
 import { answerTag, questionTag, quickTag, subjectName } from '../utils/label'
 import { answerSourceLabel, hasAnswerContent, isImageOnlyAnswer } from '../utils/answer'
 import { compressImage } from '../utils/image'
+import { ensureQuestionImages } from '../utils/questionImages'
 import { invertIdSelection, selectAllIds, toggleIdSelection } from '../utils/selection'
-import { sortBankQuestions, type BankSortMode } from '../utils/questionOrder'
+import { useBankFilters } from '../composables/useBankFilters'
+import { useBankBulk } from '../composables/useBankBulk'
 import { COMMON_SUBJECTS, DIFFICULTY_LABELS, MASTERY_META, QUESTION_TYPES, TYPE_BADGE_CLASS, DEFAULT_ERROR_TAGS, gradeRank, type AnswerBlock, type ContentDoc, type LayoutCols, type Mastery, type Question } from '../types'
 
-const keyword = ref(ui.bankKeyword || '')
-const filterSubject = ref('')
-const filterGrade = ref('')
-const filterYear = ref('')
-const filterType = ref('')
-const filterDifficulty = ref('')
-const filterKnowledge = ref('')
-const filterPaper = ref('')
-/** 默认只看当前学员；选「全部学员」可跨学员检索 */
-const filterStudent = ref(ui.activeStudentId == null ? '' : String(ui.activeStudentId))
-const filterErrorTag = ref('')
-const filterMastery = ref('')
-const filterDetached = ref(false)
-// 默认最新优先：刚录入的错题总在第一页最前面，不用翻到末尾找
-const sortBy = ref<BankSortMode>('new')
-
-const pageIndex = ref(1)
-const pageSize = 24
+const {
+  keyword,
+  filterSubject,
+  filterGrade,
+  filterYear,
+  filterType,
+  filterDifficulty,
+  filterKnowledge,
+  filterPaper,
+  filterStudent,
+  filterErrorTag,
+  filterMastery,
+  filterDetached,
+  sortBy,
+  pageIndex,
+  pageSize,
+  years,
+  subjectOptions,
+  subjectCandidates,
+  gradeOptions,
+  knowledgeOptions,
+  errorTagOptions,
+  studentOptions,
+  filtered,
+  totalPages,
+  paged,
+  hasFilters,
+  unrecognizedQuestions,
+  highlight,
+  resetFilters
+} = useBankFilters()
 
 /**
  * 版式（每行 1/2/4 列）：读到全局偏好，改了立刻回流到设置并落库。
@@ -105,18 +126,11 @@ const answerOverwriteTarget = ref<Question | null>(null)
 /** 覆盖确认弹窗要执行的动作：识别后覆盖 / 只存图覆盖 */
 const answerOverwriteMode = ref<'recognize' | 'image'>('recognize')
 const pendingDelete = ref<Question | null>(null)
-/** 本课批量判定面板 */
-const lessonJudgeOpen = ref(false)
-const judging = ref(false)
-
-/** 批量设置科目的面板与草稿值 */
-const subjectModal = ref(false)
-const bulkSubject = ref('')
-/** 批量设置年级的面板与草稿值 */
-const gradeModal = ref(false)
-const bulkGrade = ref('')
-/** 右侧属性面板的科目输入草稿：输入过程中不回写题库，失焦/回车才落盘 */
-const subjectDraft = ref('')
+/** 「设置到其他学员」弹窗：勾选目标学员 → 批量复制题目 → 展示成功 / 跳过 / 失败结果 */
+const shareOpen = ref(false)
+const shareStudentIds = ref<number[]>([])
+const shareBusy = ref(false)
+const shareResults = ref<ShareQuestionResult[] | null>(null)
 const imagePreview = ref('')
 const layoutBusy = ref(false)
 const layoutStatus = ref('')
@@ -127,6 +141,118 @@ const batchAnalysis = ref(false)
 const paperOpen = ref(false)
 const quickOpen = ref(false)
 let suppressDirty = false
+
+const {
+  lessonJudgeOpen,
+  judging,
+  subjectModal,
+  bulkSubject,
+  gradeModal,
+  bulkGrade,
+  subjectDraft,
+  pendingExportQuestions,
+  markMastered,
+  applyBulkMastery,
+  cycleMastery,
+  tagSelected,
+  setMastery,
+  toggleErrorTag,
+  onBulkTag,
+  openSubjectModal,
+  openGradeModal,
+  applyGradeToSelected,
+  onGradeChange,
+  applySubjectToSelected,
+  onSubjectCommit,
+  goExportPending
+} = useBankBulk(draft, filterStudent)
+
+/** 可设置的目标学员：除原题所属学员以外的全部学员 */
+const shareCandidates = computed(() => state.students.filter((student) => student.id !== draft.value?.student_id))
+const shareOrigin = computed(() => (draft.value ? questionOriginOf(draft.value) : ''))
+const shareSummary = computed(() => {
+  const results = shareResults.value ?? []
+  return {
+    success: results.filter((item) => item.status === 'success').length,
+    skipped: results.filter((item) => item.status === 'skipped').length,
+    failed: results.filter((item) => item.status === 'failed').length
+  }
+})
+
+/** 该学员的错题本里是否已有这道题（原题或同源副本）——列表里提前标出，提交后会跳过 */
+function shareOwnedBy(studentId: number): boolean {
+  return studentOwnsQuestion(studentId, shareOrigin.value)
+}
+
+function toggleShareStudent(studentId: number): void {
+  shareStudentIds.value = shareStudentIds.value.includes(studentId)
+    ? shareStudentIds.value.filter((id) => id !== studentId)
+    : [...shareStudentIds.value, studentId]
+}
+
+function toggleShareAll(): void {
+  const all = shareCandidates.value.map((student) => student.id)
+  shareStudentIds.value = all.length && shareStudentIds.value.length === all.length ? [] : all
+}
+
+async function openShareDialog(): Promise<void> {
+  if (!draft.value) return
+  // 先保存当前编辑：批量设置以已保存的题目内容为准，避免把未保存的改动漏掉
+  if (dirty.value) await flushDraft(true)
+  shareResults.value = null
+  shareStudentIds.value = []
+  shareOpen.value = true
+}
+
+function closeShareDialog(): void {
+  if (shareBusy.value) return
+  shareOpen.value = false
+  shareResults.value = null
+}
+
+function shareStatusLabel(status: ShareQuestionResult['status']): string {
+  return status === 'success' ? '成功' : status === 'skipped' ? '跳过' : '失败'
+}
+
+async function applyShare(): Promise<void> {
+  const source = draft.value
+  if (!source || shareBusy.value) return
+  const ids = [...shareStudentIds.value]
+  if (!ids.length) {
+    toast('请先勾选要设置的学员', 'warning')
+    return
+  }
+  shareBusy.value = true
+  try {
+    const results = await shareQuestionToStudents(source.id, ids)
+    shareResults.value = results
+    // 原题可能刚补了 uid（副本据此判重）：同步回草稿，便于再次打开时标出「已拥有」
+    const fresh = state.questions.find((q) => q.id === source.id)
+    if (fresh && draft.value?.id === fresh.id) {
+      draft.value.uid = fresh.uid
+      draft.value.origin_uid = fresh.origin_uid
+    }
+    const ok = results.filter((item) => item.status === 'success').length
+    const skipped = results.filter((item) => item.status === 'skipped').length
+    const failed = results.filter((item) => item.status === 'failed').length
+    const parts = [`成功 ${ok}`]
+    if (skipped) parts.push(`跳过 ${skipped}`)
+    if (failed) parts.push(`失败 ${failed}`)
+    toast(`设置到其他学员：${parts.join('，')}`, failed ? 'warning' : 'success', 3600)
+  } catch (error) {
+    toast('批量设置失败：' + ((error as Error).message || '未知错误'), 'error', 5200)
+  } finally {
+    shareBusy.value = false
+  }
+}
+
+/** 只重试失败项：回到勾选态并预选之前失败的学员 */
+function retryShareFailed(): void {
+  const failed = (shareResults.value ?? []).filter((item) => item.status === 'failed').map((item) => item.studentId)
+  if (!failed.length) return
+  shareStudentIds.value = failed
+  shareResults.value = null
+}
 
 const activePaper = computed(() => (draft.value ? paperOf(draft.value) : undefined))
 const contentStats = computed(() => (draft.value?.content ? summarizeContent(draft.value.content) : null))
@@ -165,11 +291,12 @@ const answerPickPaper = computed(() => {
 })
 const activePendingLabel = computed(() => answerTag(answerPickPaper.value?.subject, activePendingIndex.value))
 const answerPickTarget = computed(() => state.questions.find((q) => q.id === answerPickTargetId.value) ?? null)
-const answerPickSummary = computed(() => {
+const answerPickSummaryHtml = computed(() => {
   const question = answerPickTarget.value
   if (!question) return ''
   const line = (question.text || '').split('\n').map((item) => item.trim()).find(Boolean) || '（无题干文字）'
-  return `${questionLabelOf(question)} · ${paperOf(question)?.title || '未关联试卷'} · ${line}`
+  const prefix = `${questionLabelOf(question)} · ${paperOf(question)?.title || '未关联试卷'} · `
+  return `${escapeHtml(prefix)}${renderMathSnippet(line, { maxLength: 110 })}`
 })
 const answerOverwriteLabel = computed(() =>
   answerOverwriteTarget.value ? questionLabelOf(answerOverwriteTarget.value) : ''
@@ -178,20 +305,6 @@ const answerOverwriteLabel = computed(() =>
 watch(draft, () => {
   if (!suppressDirty) dirty.value = true
 }, { deep: true })
-
-watch(keyword, (value) => {
-  ui.bankKeyword = value
-  pageIndex.value = 1
-})
-
-// 在「学员」页切换学员后，题库筛选跟着走，避免列表与顶栏数字对不上
-watch(
-  () => ui.activeStudentId,
-  (id) => {
-    filterStudent.value = id == null ? '' : String(id)
-    pageIndex.value = 1
-  }
-)
 
 watch(
   () => [ui.pendingAnswers.length, ui.activePendingAnswerId] as const,
@@ -203,140 +316,15 @@ watch(
   }
 )
 
-/** 筛选项全部从题目快照派生 —— 删掉试卷后，这些选项依然完整 */
-const years = computed(() =>
-  Array.from(new Set(state.questions.map((q) => contextOfQuestion(q).exam_date.slice(0, 4)).filter(Boolean))).sort((a, b) =>
-    b.localeCompare(a)
-  )
-)
-const subjectOptions = computed(() =>
-  Array.from(new Set(state.questions.map((q) => contextOfQuestion(q).subject.trim()).filter(Boolean))).sort((a, b) =>
-    a.localeCompare(b, 'zh-CN')
-  )
-)
-/** 科目输入建议：常用学科 + 学员报读科目 + 已有题目的学科（已用过的排前面） */
-const subjectCandidates = computed(() =>
-  Array.from(
-    new Set(
-      [
-        ...subjectOptions.value,
-        ...state.students.flatMap((s) => s.subjects ?? []),
-        ...COMMON_SUBJECTS
-      ]
-        .map((item) => item.trim())
-        .filter(Boolean)
-    )
-  )
-)
-const gradeOptions = computed(() =>
-  Array.from(new Set(state.questions.map((q) => contextOfQuestion(q).grade.trim()).filter(Boolean))).sort(
-    (a, b) => gradeRank(a) - gradeRank(b) || a.localeCompare(b, 'zh-CN')
-  )
-)
-const knowledgeOptions = computed(() => Array.from(new Set(state.questions.flatMap((q) => q.knowledge))).sort((a, b) => a.localeCompare(b, 'zh-CN')))
-const errorTagOptions = computed(() => {
-  const used = state.questions.flatMap((q) => q.error_tags ?? [])
-  return Array.from(new Set([...DEFAULT_ERROR_TAGS, ...used]))
-})
-const studentOptions = computed(() => state.students)
-
-const filtered = computed(() => {
-  const kw = keyword.value.trim().toLowerCase()
-  const list = state.questions.filter((q) => {
-    const ctx = contextOfQuestion(q)
-    if (filterStudent.value && String(q.student_id ?? '') !== filterStudent.value) return false
-    if (filterSubject.value && ctx.subject.trim() !== filterSubject.value) return false
-    if (filterGrade.value && ctx.grade.trim() !== filterGrade.value) return false
-    if (filterYear.value && !ctx.exam_date.startsWith(filterYear.value)) return false
-    if (filterPaper.value) {
-      if (filterPaper.value === 'detached') {
-        if (q.paper_id != null) return false
-      } else if (String(q.paper_id) !== filterPaper.value) {
-        return false
-      }
-    }
-    if (filterDetached.value && q.paper_id != null) return false
-    if (filterType.value && q.question_type !== filterType.value) return false
-    if (filterDifficulty.value && String(q.difficulty) !== filterDifficulty.value) return false
-    if (filterKnowledge.value && !q.knowledge.includes(filterKnowledge.value)) return false
-    if (filterErrorTag.value && !(q.error_tags ?? []).includes(filterErrorTag.value)) return false
-    if (filterMastery.value && String(q.mastery) !== filterMastery.value) return false
-    if (kw) {
-      const haystack = [
-        q.text,
-        q.answer,
-        q.question_type,
-        q.knowledge.join(' '),
-        (q.error_tags ?? []).join(' '),
-        ctx.paper_title,
-        ctx.subject,
-        ctx.student_name
-      ]
-        .join(' ')
-        .toLowerCase()
-      if (!haystack.includes(kw)) return false
-    }
-    return true
-  })
-  return sortBankQuestions(list, sortBy.value)
-})
-
-const totalPages = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageSize)))
-const paged = computed(() => filtered.value.slice((pageIndex.value - 1) * pageSize, pageIndex.value * pageSize))
-const hasFilters = computed(
-  () =>
-    !!(
-      keyword.value ||
-      filterSubject.value ||
-      filterGrade.value ||
-      filterYear.value ||
-      filterType.value ||
-      filterDifficulty.value ||
-      filterKnowledge.value ||
-      filterPaper.value ||
-      filterStudent.value ||
-      filterErrorTag.value ||
-      filterMastery.value ||
-      filterDetached.value
-    )
-)
-const unrecognizedQuestions = computed(() => filtered.value.filter((q) => !hasContentDoc(q.content)))
-
-watch(filtered, () => {
-  pageIndex.value = Math.min(pageIndex.value, totalPages.value)
-})
-
-// 新录入的题会排在「最新优先」第一位；题目数增加时回到第一页，
-// 避免用户还停在第 N 页、看不到刚录的题
-watch(
-  () => state.questions.length,
-  (next, prev) => {
-    if (next > prev) pageIndex.value = 1
-  }
-)
-
-watch(subjectOptions, (options) => {
-  if (filterSubject.value && !options.includes(filterSubject.value)) filterSubject.value = ''
-})
-
-watch(gradeOptions, (options) => {
-  if (filterGrade.value && !options.includes(filterGrade.value)) filterGrade.value = ''
-})
-
-function escapeHtml(text: string): string {
-  return text.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string)
+/** 弹窗摘要：截断但不切断公式，$...$ 渲染成可视化公式（异常时降级原文） */
+function snippetHtml(text: string, maxLength = 110): string {
+  return renderMathSnippet(text, { maxLength })
 }
 
-function highlight(text: string): string {
-  const kw = keyword.value.trim()
-  if (!kw) return escapeHtml(text)
-  const pattern = new RegExp(`(${kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi')
-  return escapeHtml(text).replace(pattern, '<mark>$1</mark>')
-}
-
-function snippet(text: string): string {
-  const clean = text.replace(/\s+/g, ' ').trim()
-  return clean.length > 110 ? `${clean.slice(0, 110)}…` : clean
+/** 卡片题干：公式渲染 + 关键词高亮；无文字时保留原占位提示 */
+function cardTextHtml(text: string): string {
+  if (!text) return '<span style="color:#a2a9b8">（图片题 · 导出按原图排版）</span>'
+  return renderMathSnippet(text, { maxLength: 110, highlight })
 }
 
 /** 题目在其所属试卷内的序号（从 1 开始） */
@@ -362,249 +350,6 @@ function sourceLine(question: Question): string {
   return parts.filter(Boolean).join(' · ') || '未指定来源'
 }
 
-/** 当前筛选学员范围内所有「待攻克」（未掌握 + 半懂）题目，按最新优先排序 */
-const pendingExportQuestions = computed(() => {
-  const sid = filterStudent.value === '' ? null : Number(filterStudent.value)
-  return state.questions
-    .filter((q) => (sid == null ? true : q.student_id === sid) && q.mastery !== 2)
-    .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id - a.id)
-})
-
-/** 批量把选中的题标为已掌握 */
-async function markMastered() {
-  if (!ui.exportIds.length) return
-  const count = await setQuestionsMastery(ui.exportIds, 2)
-  if (draft.value && ui.exportIds.includes(draft.value.id)) {
-    const latest = state.questions.find((q) => q.id === draft.value!.id)
-    if (latest) {
-      draft.value.mastery = latest.mastery
-      draft.value.mastered_at = latest.mastered_at
-    }
-  }
-  toast(`已把 ${count} 道题标记为已掌握`, 'success', 2600)
-}
-
-/** 批量设置掌握度（三档：未掌握 / 半懂 / 已掌握） */
-async function applyBulkMastery(level: Mastery, countWrong = false): Promise<void> {
-  const ids = [...ui.exportIds]
-  if (!ids.length) return
-  judging.value = true
-  try {
-    const updated = await setQuestionsMastery(ids, level, { countWrong })
-    if (draft.value && ids.includes(draft.value.id)) {
-      const latest = state.questions.find((q) => q.id === draft.value!.id)
-      if (latest) {
-        draft.value.mastery = latest.mastery
-        draft.value.wrong_count = latest.wrong_count
-        draft.value.last_wrong_at = latest.last_wrong_at
-        draft.value.mastered_at = latest.mastered_at
-      }
-    }
-    lessonJudgeOpen.value = false
-    toast(`已把 ${updated} 道题设为「${MASTERY_META[level].label}」`, 'success', 2800)
-  } finally {
-    judging.value = false
-  }
-}
-
-/** 卡片上一步点击循环切换掌握度：未掌握 → 半懂 → 已掌握 → 未掌握 */
-async function cycleMastery(question: Question): Promise<void> {
-  const next = (((question.mastery ?? 0) + 1) % 3) as Mastery
-  await setQuestionMastery(question.id, next)
-  if (draft.value?.id === question.id) {
-    const latest = state.questions.find((q) => q.id === question.id)
-    if (latest) {
-      draft.value.mastery = latest.mastery
-      draft.value.mastered_at = latest.mastered_at
-    }
-  }
-  toast(`已标记为「${MASTERY_META[next].label}」`, 'success', 1600)
-}
-
-/** 批量打错因标签 */
-async function tagSelected(tag: string) {
-  if (!ui.exportIds.length) {
-    toast('请先勾选题目', 'warning')
-    return
-  }
-  for (const id of ui.exportIds) {
-    const question = state.questions.find((q) => q.id === id)
-    if (!question) continue
-    if (question.error_tags.includes(tag)) continue
-    await updateQuestion(id, { error_tags: [...question.error_tags, tag] })
-  }
-  toast(`已给 ${ui.exportIds.length} 道题打上「${tag}」`, 'success', 2600)
-}
-
-/** 切换单题掌握度 */
-async function setMastery(level: Mastery) {
-  const question = draft.value
-  if (!question) return
-  await setQuestionMastery(question.id, level)
-  const latest = state.questions.find((q) => q.id === question.id)
-  if (latest) {
-    question.mastery = latest.mastery
-    question.mastered_at = latest.mastered_at
-  }
-  toast(`已标记为「${MASTERY_META[level].label}」`, 'success', 2000)
-}
-
-/** 给当前题目增删一个错因标签 */
-async function toggleErrorTag(tag: string) {
-  const question = draft.value
-  if (!question) return
-  const next = question.error_tags.includes(tag)
-    ? question.error_tags.filter((item) => item !== tag)
-    : [...question.error_tags, tag]
-  question.error_tags = next
-  await updateQuestion(question.id, { error_tags: next })
-}
-
-/** 批量打错因：下拉选完立刻执行并复位 */
-async function onBulkTag(event: Event) {
-  const select = event.target as HTMLSelectElement
-  const tag = select.value
-  select.value = ''
-  if (!tag) return
-  await tagSelected(tag)
-}
-
-/** 打开批量设科目面板，预填第一道选中题的科目方便微调 */
-function openSubjectModal() {
-  if (!ui.exportIds.length) {
-    toast('请先勾选题目', 'warning')
-    return
-  }
-  const first = state.questions.find((q) => q.id === ui.exportIds[0])
-  bulkSubject.value = first ? contextOfQuestion(first).subject : ''
-  subjectModal.value = true
-}
-
-/** 把当前编辑中的题目拉回最新状态，避免右侧属性面板显示旧科目 */
-function refreshDraftSource(ids: number[]): void {
-  const current = draft.value
-  if (!current || !ids.includes(current.id)) return
-  const fresh = state.questions.find((q) => q.id === current.id)
-  if (!fresh) return
-  current.source = { ...fresh.source }
-  subjectDraft.value = fresh.source.subject
-}
-
-/** 打开批量设年级面板，预填第一道选中题的年级方便微调 */
-function openGradeModal() {
-  if (!ui.exportIds.length) {
-    toast('请先勾选题目', 'warning')
-    return
-  }
-  const first = state.questions.find((q) => q.id === ui.exportIds[0])
-  bulkGrade.value = first ? contextOfQuestion(first).grade.trim() : ''
-  gradeModal.value = true
-}
-
-/**
- * 批量设置年级：只改所选题目自身的来源快照，不影响所属试卷与其他同卷题目。
- * 传入空字符串表示清除年级（回到「未设年级」）。
- */
-async function applyGradeToSelected(grade: string): Promise<void> {
-  const ids = [...ui.exportIds]
-  if (!ids.length) return
-  const value = grade.trim()
-  let changed = 0
-  for (const id of ids) {
-    const question = state.questions.find((q) => q.id === id)
-    if (!question) continue
-    const ctx = contextOfQuestion(question)
-    if (ctx.grade.trim() === value) continue
-    await updateQuestion(id, { source: { ...ctx, grade: value } })
-    changed += 1
-  }
-  refreshDraftSource(ids)
-  gradeModal.value = false
-  if (!changed) {
-    toast('所选题目的年级没有变化', 'info', 2400)
-    return
-  }
-  toast(
-    value ? `已把 ${changed} 道题的年级设为「${value}」` : `已清除 ${changed} 道题的年级`,
-    'success',
-    2800
-  )
-}
-
-/** 单题改年级：改完即落盘，不需要再点保存 */
-async function onGradeChange(grade: string): Promise<void> {
-  const question = draft.value
-  if (!question) return
-  const ctx = contextOfQuestion(question)
-  if (ctx.grade.trim() === grade.trim()) return
-  const source = { ...ctx, grade }
-  question.source = source
-  await updateQuestion(question.id, { source })
-  toast(grade ? `年级已设为「${grade}」` : '已清除该题年级', 'success', 2000)
-}
-
-/**
- * 批量设置科目：只改所选题目自身的来源快照，不影响所属试卷与其他同卷题目。
- * 传入空字符串表示清除科目（回到「未设学科」）。
- */
-async function applySubjectToSelected(subject: string): Promise<void> {
-  const ids = [...ui.exportIds]
-  if (!ids.length) return
-  const value = subject.trim()
-  let changed = 0
-  for (const id of ids) {
-    const question = state.questions.find((q) => q.id === id)
-    if (!question) continue
-    const ctx = contextOfQuestion(question)
-    if (ctx.subject.trim() === value) continue
-    // 先补齐来源快照再改科目：即使之后试卷被删，科目与分类也不会丢
-    await updateQuestion(id, { source: { ...ctx, subject: value } })
-    changed += 1
-  }
-  refreshDraftSource(ids)
-  subjectModal.value = false
-  if (!changed) {
-    toast('所选题目的科目没有变化', 'info', 2400)
-    return
-  }
-  toast(
-    value ? `已把 ${changed} 道题的科目设为「${value}」` : `已清除 ${changed} 道题的科目`,
-    'success',
-    2800
-  )
-}
-
-/** 单题改科目：改完即落盘，不需要再点保存 */
-async function onSubjectCommit(value: string): Promise<void> {
-  const question = draft.value
-  if (!question) return
-  const subject = value.trim()
-  const ctx = contextOfQuestion(question)
-  if (ctx.subject.trim() === subject) return
-  const source = { ...ctx, subject }
-  question.source = source
-  subjectDraft.value = subject
-  await updateQuestion(question.id, { source })
-  toast(subject ? `科目已设为「${subject}」` : '已清除该题科目', 'success', 2000)
-}
-
-function resetFilters() {
-  keyword.value = ''
-  filterSubject.value = ''
-  filterGrade.value = ''
-  filterYear.value = ''
-  filterType.value = ''
-  filterDifficulty.value = ''
-  filterKnowledge.value = ''
-  filterPaper.value = ''
-  filterStudent.value = ''
-  filterErrorTag.value = ''
-  filterMastery.value = ''
-  filterDetached.value = false
-  sortBy.value = 'new'
-  pageIndex.value = 1
-}
-
 function toggleSelect(id: number) {
   ui.exportIds = toggleIdSelection(ui.exportIds, id)
 }
@@ -622,19 +367,6 @@ function invertVisibleSelection() {
 
 function clearSelection() {
   ui.exportIds = []
-}
-
-/** 一键选中当前学员所有未掌握和半懂的错题并前往导出 */
-function goExportPending() {
-  const list = pendingExportQuestions.value
-  if (!list.length) {
-    toast('当前没有未掌握或半懂的错题', 'info', 2600)
-    return
-  }
-  ui.exportIds = list.map((q) => q.id)
-  ui.exportTab = 'export'
-  ui.view = 'export'
-  toast(`已带入 ${list.length} 道待攻克错题（未掌握 + 半懂）`, 'success', 2400)
 }
 
 function goExport() {
@@ -655,8 +387,15 @@ async function openQuestion(question: Question) {
   if (draft.value && dirty.value) await flushDraft(true)
   ui.activeQuestionId = question.id
   suppressDirty = true
+  // 草稿是普通对象副本，先确保原图与答案图已从 assets 读入内存
+  await ensureQuestionImages([question])
   draft.value = {
     ...question,
+    // image / answerImage 在题库对象上是不可枚举的惰性 getter（按需从 assets 取图），
+    // 对象展开不会带过来；草稿是普通副本，必须显式拷贝已加载的 dataURL，
+    // 否则编辑面板看不到原图，保存时还会把答案图当成「被清空」
+    image: question.image || '',
+    answerImage: question.answerImage || undefined,
     knowledge: [...question.knowledge],
     regions: [...question.regions],
     content: question.content ? (JSON.parse(JSON.stringify(question.content)) as ContentDoc) : undefined,
@@ -1344,7 +1083,7 @@ onBeforeUnmount(() => {
               <div class="q-thumb-index">{{ questionLabelOf(question) }}</div>
             </div>
             <div class="q-body">
-              <div class="q-text" v-html="question.text ? highlight(snippet(question.text)) : '<span style=\'color:#a2a9b8\'>（图片题 · 导出按原图排版）</span>'"></div>
+              <div class="q-text" v-html="cardTextHtml(question.text)"></div>
               <div class="q-meta">
                 <span class="badge" :class="TYPE_BADGE_CLASS[question.question_type] || 'badge-gray'">{{ question.question_type }}</span>
                 <span class="chip">
@@ -1535,6 +1274,9 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="editor-actions">
+          <button class="btn btn-primary btn-sm" title="把这道题批量设置到其他学员的错题本（复用内容与图片，不重新录题）" @click="openShareDialog">
+            <UserPlus :size="13" /> 设置到其他学员
+          </button>
           <button class="btn btn-danger btn-sm" @click="pendingDelete = draft"><Trash2 :size="13" /> 删除题目</button>
           <span class="hint" style="margin-left: auto"><span class="kbd">Ctrl</span> + <span class="kbd">S</span> 保存</span>
         </div>
@@ -1610,7 +1352,7 @@ onBeforeUnmount(() => {
 
     <AppModal v-if="pendingDelete" title="删除这道题目？" @close="pendingDelete = null">
       <template #description>题目图片与文字记录将被移除，无法恢复。</template>
-      <div class="hint">{{ snippet(pendingDelete.text || '（无文字）') }}</div>
+      <div class="hint" v-html="snippetHtml(pendingDelete.text || '（无文字）')"></div>
       <template #actions>
         <button class="btn" @click="pendingDelete = null">取消</button>
         <button class="btn btn-danger" @click="confirmDelete"><Trash2 :size="14" /> 确认删除</button>
@@ -1669,7 +1411,8 @@ onBeforeUnmount(() => {
         </div>
         <div v-else-if="answerPickError" class="answer-pick-error">{{ answerPickError }}</div>
         <div v-else class="answer-pick-target">
-          {{ answerPickSummary || '点击下方任意题目卡片，选中要填入答案的题目' }}
+          <span v-if="answerPickSummaryHtml" v-html="answerPickSummaryHtml"></span>
+          <template v-else>点击下方任意题目卡片，选中要填入答案的题目</template>
         </div>
         <div v-if="!answerPickBusy" class="answer-pick-tip">
           存图不调用 AI，答案按原图保存；识别可稍后在题目文档中再做。
@@ -1703,7 +1446,7 @@ onBeforeUnmount(() => {
           「{{ answerOverwriteLabel }}」已有参考答案，识别结果将覆盖原答案。
         </template>
       </template>
-      <div class="hint">{{ snippet(answerOverwriteTarget.text || '（无题干文字）') }}</div>
+      <div class="hint" v-html="snippetHtml(answerOverwriteTarget.text || '（无题干文字）')"></div>
       <template #actions>
         <button class="btn" @click="answerOverwriteTarget = null">取消</button>
         <button
@@ -1716,6 +1459,83 @@ onBeforeUnmount(() => {
         <button v-else class="btn btn-primary" @click="confirmAnswerOverwrite">
           <Sparkles :size="14" /> 覆盖并识别
         </button>
+      </template>
+    </AppModal>
+
+    <AppModal v-if="shareOpen && draft" title="把这道题设置到其他学员" :width="560" :z-index="95" @close="closeShareDialog">
+      <template #description>
+        复用这道题的题干、选项、图片、答案、解析、知识点与题型 / 难度 / 错因；图片直接共用原图文件，不重复占用空间；
+        各学员独立记录掌握度（新加入从「未掌握」开始）。已拥有该题的学员会自动跳过。
+      </template>
+
+      <template v-if="shareResults">
+        <div class="share-summary">
+          <span class="share-pill is-success">成功 {{ shareSummary.success }}</span>
+          <span class="share-pill is-skipped">跳过 {{ shareSummary.skipped }}</span>
+          <span class="share-pill is-failed">失败 {{ shareSummary.failed }}</span>
+        </div>
+        <div class="share-result-list">
+          <div v-for="item in shareResults" :key="item.studentId" class="share-result-row" :class="`is-${item.status}`">
+            <span class="share-result-flag">{{ shareStatusLabel(item.status) }}</span>
+            <span class="share-result-name">{{ item.studentName }}</span>
+            <span class="share-result-reason" :title="item.reason">{{ item.reason }}</span>
+          </div>
+        </div>
+        <div class="hint" style="margin-top: 10px; line-height: 1.7">
+          跳过的学员已经拥有这道题（原题或之前设置过的副本），不会重复添加；失败的学员可点「重试失败项」。
+        </div>
+      </template>
+
+      <template v-else>
+        <div class="share-toolbar">
+          <span class="hint">选择要设置的学员（已选 {{ shareStudentIds.length }}/{{ shareCandidates.length }}）</span>
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            :disabled="!shareCandidates.length"
+            @click="toggleShareAll"
+          >
+            {{ shareStudentIds.length && shareStudentIds.length === shareCandidates.length ? '取消全选' : '全选' }}
+          </button>
+        </div>
+        <div v-if="shareCandidates.length" class="share-student-list">
+          <label
+            v-for="student in shareCandidates"
+            :key="student.id"
+            class="share-student-row"
+            :class="{ checked: shareStudentIds.includes(student.id) }"
+          >
+            <input
+              type="checkbox"
+              :checked="shareStudentIds.includes(student.id)"
+              @change="toggleShareStudent(student.id)"
+            />
+            <span class="share-student-name">{{ student.name }}</span>
+            <span class="share-student-meta">{{ student.grade || '未设年级' }}{{ student.archived ? ' · 已归档' : '' }}</span>
+            <span v-if="shareOwnedBy(student.id)" class="badge badge-amber">已拥有</span>
+          </label>
+        </div>
+        <div v-else class="hint" style="padding: 10px 0">还没有其他学员，请先到「学员」页添加。</div>
+        <div class="hint" style="margin-top: 10px; line-height: 1.7">
+          标有「已拥有」的学员提交后会记为「跳过」；新加入的题目掌握度从「未掌握」开始、做错次数记 1 次，之后各自独立统计。
+        </div>
+      </template>
+
+      <template #actions>
+        <template v-if="shareResults">
+          <button v-if="shareSummary.failed" class="btn" :disabled="shareBusy" @click="retryShareFailed">
+            重试失败项（{{ shareSummary.failed }}）
+          </button>
+          <button class="btn btn-primary" @click="closeShareDialog">完成</button>
+        </template>
+        <template v-else>
+          <button class="btn" :disabled="shareBusy" @click="closeShareDialog">取消</button>
+          <button class="btn btn-primary" :disabled="!shareStudentIds.length || shareBusy" @click="applyShare">
+            <Loader2 v-if="shareBusy" :size="14" class="spin" />
+            <UserPlus v-else :size="14" />
+            {{ shareBusy ? '正在设置…' : `设置到 ${shareStudentIds.length} 位学员` }}
+          </button>
+        </template>
       </template>
     </AppModal>
 
@@ -1752,606 +1572,4 @@ onBeforeUnmount(() => {
   </div>
 </template>
 
-<style scoped>
-.bank-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-.filter-bar {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 16px;
-  background: #fff;
-  border-bottom: 1px solid var(--border);
-}
-.filter-row {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  flex-wrap: wrap;
-}
-.search-box {
-  position: relative;
-  width: 236px;
-  flex-shrink: 0;
-}
-.search-icon {
-  position: absolute;
-  left: 10px;
-  top: 50%;
-  transform: translateY(-50%);
-  color: var(--text-3);
-}
-.search-input {
-  width: 100%;
-  height: 32px;
-  border: 1px solid var(--border-strong);
-  border-radius: 8px;
-  padding: 0 26px 0 31px;
-  font-size: 13px;
-  outline: none;
-  transition: border 0.15s, box-shadow 0.15s;
-}
-.search-input:focus {
-  border-color: #a5a0f5;
-  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.12);
-}
-.clear-btn {
-  position: absolute;
-  right: 6px;
-  top: 50%;
-  transform: translateY(-50%);
-  border: 0;
-  background: transparent;
-  color: var(--text-3);
-  display: grid;
-  place-items: center;
-  padding: 3px;
-  border-radius: 4px;
-}
-.clear-btn:hover {
-  background: #f0f2f8;
-}
-.filter-select {
-  width: 96px;
-  height: 32px;
-  padding-top: 0;
-  padding-bottom: 0;
-  font-size: 12.5px;
-}
-.btn-ai {
-  border-color: transparent;
-  background: linear-gradient(135deg, #8b5cf6, #4f46e5);
-  color: #fff;
-  font-weight: 600;
-  box-shadow: 0 3px 10px rgba(109, 40, 217, 0.32);
-}
-.btn-ai:hover:not(:disabled) {
-  background: linear-gradient(135deg, #7c3aed, #4338ca);
-  border-color: transparent;
-}
-.btn-ai:disabled {
-  background: #eef0f7;
-  color: var(--text-3);
-  border-color: var(--border);
-  box-shadow: none;
-  opacity: 1;
-}
-.selection-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 26px;
-  padding: 0 9px;
-  background: var(--accent-soft);
-  border: 1px solid #d2d0fa;
-  color: var(--accent-dark);
-  border-radius: 999px;
-  font-size: 11.5px;
-}
-.batch-options {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.batch-option {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 9px 11px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: #fafbfe;
-  cursor: pointer;
-}
-.batch-option:hover {
-  border-color: #c9c4f7;
-}
-.batch-option input {
-  flex-shrink: 0;
-  margin: 2px 0 0;
-  accent-color: #5b52ea;
-}
-.batch-option strong {
-  display: block;
-  color: var(--text);
-  font-size: 12.5px;
-  font-weight: 600;
-}
-.batch-option em {
-  display: block;
-  margin-top: 2px;
-  color: var(--text-3);
-  font-size: 11.5px;
-  font-style: normal;
-  line-height: 1.5;
-}
-.list-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 10px 18px 0;
-}
-.list-tools {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-}
-.bank-content {
-  flex: 1;
-  overflow: auto;
-  padding: 12px 18px 24px;
-  /* 预留滚动条宽度，避免「列数变多→出现滚动条→宽度变化→列数回退」的来回抖动 */
-  scrollbar-gutter: stable;
-}
-.q-card.editing {
-  border-color: #6366f1;
-  box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.18);
-}
-.q-card.answer-target {
-  border-color: #6366f1;
-  background: var(--accent-soft);
-  box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.22);
-}
-.view.answer-picking .bank-content {
-  padding-bottom: 118px;
-}
-.answer-pick-bar {
-  position: fixed;
-  left: 50%;
-  bottom: 18px;
-  /* 高于题目文档遮罩（80），低于提示弹窗（95）：选择目标过程中始终可点 */
-  z-index: 85;
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  width: min(920px, calc(100vw - 48px));
-  padding: 10px 14px;
-  background: var(--surface);
-  border: 1px solid var(--border-strong);
-  border-radius: 12px;
-  box-shadow: 0 12px 32px rgba(20, 28, 48, 0.18);
-  transform: translateX(-50%);
-}
-.answer-pick-main {
-  display: flex;
-  flex: 1;
-  min-width: 0;
-  flex-direction: column;
-  gap: 4px;
-}
-.answer-pick-mode {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
-  font-weight: 650;
-  color: var(--accent-dark);
-}
-.answer-pick-source {
-  margin-left: 4px;
-  overflow: hidden;
-  font-size: 11px;
-  font-weight: 400;
-  color: var(--text-3);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.answer-pick-tag {
-  flex-shrink: 0;
-  padding: 0 6px;
-  font-size: 11.5px;
-  line-height: 18px;
-  color: #b45309;
-  background: #fef3c7;
-  border: 1px solid #f3d9a4;
-  border-radius: 999px;
-}
-.answer-pick-count {
-  flex-shrink: 0;
-  font-size: 11px;
-  font-weight: 400;
-  color: var(--text-3);
-  white-space: nowrap;
-}
-.answer-pick-target {
-  overflow: hidden;
-  font-size: 12px;
-  color: var(--text);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.answer-pick-tip {
-  margin-top: 2px;
-  font-size: 11px;
-  color: var(--text-3);
-  line-height: 1.5;
-}
-.answer-pick-progress {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--accent);
-}
-.answer-pick-error {
-  overflow: hidden;
-  font-size: 12px;
-  color: var(--danger);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.answer-pick-actions {
-  display: flex;
-  flex-shrink: 0;
-  align-items: center;
-  gap: 8px;
-}
-.q-thumb-index {
-  position: absolute;
-  left: 7px;
-  top: 7px;
-  max-width: calc(100% - 14px);
-  overflow: hidden;
-  background: rgba(255, 255, 255, 0.92);
-  border: 1px solid var(--border);
-  color: var(--text-2);
-  font-size: 10.5px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-weight: 600;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.q-source {
-  font-size: 11px;
-  color: var(--text-3);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  border-top: 1px dashed #eef0f5;
-  padding-top: 6px;
-  margin-top: 2px;
-}
-.pager {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
-  padding: 22px 0 8px;
-}
-.editor-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 10px;
-  padding-bottom: 12px;
-  margin-bottom: 14px;
-  border-bottom: 1px solid var(--border);
-}
-.editor-image {
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  background: #fafbfe;
-  overflow: hidden;
-  margin-bottom: 14px;
-  cursor: zoom-in;
-  max-height: 220px;
-  display: flex;
-  justify-content: center;
-}
-.editor-image img {
-  max-width: 100%;
-  max-height: 220px;
-  width: auto;
-  height: auto;
-  object-fit: contain;
-  object-position: top;
-}
-.editor-image-placeholder {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  height: 40px;
-  margin-bottom: 14px;
-  border: 1px dashed var(--border);
-  border-radius: 9px;
-  background: #fafbfe;
-  color: var(--text-3);
-  font-size: 12px;
-}
-.content-pane {
-  margin-bottom: 14px;
-}
-.content-empty {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 18px 14px;
-  border: 1px dashed var(--border-strong);
-  border-radius: 9px;
-  background: #fafbfe;
-  cursor: pointer;
-}
-.content-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 8px;
-}
-.content-toolbar-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.paper-mini {
-  position: relative;
-  max-height: 340px;
-  overflow: hidden;
-  padding: 12px 14px;
-  background: #fff;
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  cursor: zoom-in;
-  --paper-base-size: 12px;
-  --paper-line-height: 1.7;
-}
-.paper-mini :deep(.content-editor) {
-  pointer-events: none;
-}
-.paper-mini::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 44px;
-  background: linear-gradient(to bottom, rgba(255, 255, 255, 0), #fff);
-  pointer-events: none;
-}
-.chip-remove {
-  border: 0;
-  background: transparent;
-  color: inherit;
-  display: grid;
-  place-items: center;
-  padding: 0;
-  margin-left: 1px;
-  opacity: 0.65;
-}
-.chip-remove:hover {
-  opacity: 1;
-}
-.inspector-attrs {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-top: 16px;
-  padding-top: 14px;
-  border-top: 1px dashed var(--border);
-}
-.inspector-attrs-title {
-  color: var(--text-2);
-  font-size: 12px;
-  font-weight: 650;
-}
-.inspector-attr {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--text-2);
-  font-size: 12px;
-}
-.inspector-attr > span {
-  width: 30px;
-  flex-shrink: 0;
-}
-.inspector-attr .select {
-  flex: 1;
-  min-width: 0;
-  height: 30px;
-  padding-top: 0;
-  padding-bottom: 0;
-  font-size: 12.5px;
-}
-.inspector-attr .input {
-  flex: 1;
-  min-width: 0;
-  height: 30px;
-  font-size: 12.5px;
-}
-.editor-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 18px;
-  padding-top: 14px;
-  border-top: 1px solid var(--border);
-}
-.spin {
-  animation: spin 0.8s linear infinite;
-}
-/* 掌握度徽标：红 / 黄 / 绿，一眼扫出薄弱题 */
-.mastery-badge {
-  display: inline-flex;
-  align-items: center;
-  height: 20px;
-  padding: 0 7px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 600;
-  border: 1px solid transparent;
-}
-.mastery-badge.is-clickable {
-  cursor: pointer;
-  transition: transform 0.12s, filter 0.12s;
-}
-.mastery-badge.is-clickable:hover {
-  filter: brightness(0.95);
-  transform: translateY(-0.5px);
-}
-.mastery-badge.mastery-0 {
-  background: #fdeced;
-  color: #c02b31;
-  border-color: #f7d3d5;
-}
-.mastery-badge.mastery-1 {
-  background: #fff6e6;
-  color: #a9660a;
-  border-color: #f8e3c2;
-}
-.mastery-badge.mastery-2 {
-  background: #e9f7f0;
-  color: #0f7d52;
-  border-color: #cfeddd;
-}
-.judge-grid {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 8px;
-}
-.judge-btn {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 5px;
-  padding: 14px 8px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: #fff;
-  cursor: pointer;
-  text-align: center;
-  transition: all 0.14s;
-}
-.judge-btn strong {
-  font-size: 13px;
-}
-.judge-btn span {
-  font-size: 11px;
-  line-height: 1.5;
-  color: var(--text-3);
-}
-.judge-btn:hover:not(:disabled) {
-  transform: translateY(-1px);
-}
-.judge-btn.ok {
-  border-color: #bfe6d8;
-  background: #f2fbf7;
-}
-.judge-btn.ok strong {
-  color: #0f6e56;
-}
-.judge-btn.half {
-  border-color: #f0dcb4;
-  background: #fdf8ec;
-}
-.judge-btn.half strong {
-  color: #8a5b12;
-}
-.judge-btn.bad {
-  border-color: #f3c9c9;
-  background: #fdf3f3;
-}
-.judge-btn.bad strong {
-  color: #a12d2d;
-}
-.judge-btn:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
-}
-.err-chip {
-  background: #f4f1fd;
-  color: #6d4bb5;
-  border: 1px solid #e6ddf9;
-}
-.inspector-attr-block {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 10px;
-}
-.inspector-attr-label {
-  font-size: 11.5px;
-  color: var(--text-3);
-  font-weight: 600;
-}
-.mastery-toggle {
-  display: flex;
-  gap: 4px;
-}
-.mastery-btn {
-  flex: 1;
-  border: 1px solid var(--border);
-  background: #fff;
-  color: var(--text-2);
-  font-size: 11.5px;
-  padding: 5px 0;
-  border-radius: 6px;
-  cursor: pointer;
-  transition: all 0.14s;
-}
-.mastery-btn:hover {
-  border-color: #c7ceee;
-}
-.mastery-btn.active {
-  background: #eef0ff;
-  border-color: #b9bdf0;
-  color: #4f46e5;
-  font-weight: 600;
-}
-.tag-picker {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-}
-.tag-btn {
-  border: 1px solid var(--border);
-  background: #fff;
-  color: var(--text-2);
-  font-size: 11.5px;
-  padding: 3px 9px;
-  border-radius: 999px;
-  cursor: pointer;
-  transition: all 0.14s;
-}
-.tag-btn:hover {
-  border-color: #c7ceee;
-}
-.tag-btn.active {
-  background: #f4f1fd;
-  border-color: #d7c9f5;
-  color: #6d4bb5;
-  font-weight: 600;
-}
-</style>
+<style scoped src="./BankView.css"></style>

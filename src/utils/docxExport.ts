@@ -26,6 +26,12 @@ const PAGE_TWIPS = {
 
 const FONT = { ascii: 'Times New Roman', eastAsia: '宋体' }
 
+/**
+ * Word 导出统一段落排版：行距 1.0（单倍，line=240 / lineRule=auto），段前、段后间距均为 0。
+ * 标题、题干、公式、插图、答案等所有段落都显式使用这组值，避免继承模板或默认样式带来的额外间距。
+ */
+const WORD_SPACING = { line: 240, lineRule: 'auto', before: 0, after: 0 } as const
+
 type RunPiece = { type: 'text'; text: string } | { type: 'math'; latex: string; display: boolean }
 
 const DELIMITER = /\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\$([^$\n]+?)\$|\\\(([\s\S]+?)\\\)/g
@@ -220,8 +226,6 @@ export async function exportDocx(
   const alignment = (value: 'left' | 'center' | 'right') =>
     value === 'center' ? AlignmentType.CENTER : value === 'right' ? AlignmentType.RIGHT : AlignmentType.LEFT
 
-  const spacingBefore = (lines: number) => (lines > 0 ? { before: lines * baseSize * PT_TO_TWIPS * 1.4 } : undefined)
-
   const mathRun = async (latex: string, display: boolean, maxWidth: number): Promise<any | null> => {
     try {
       return new DocxMath({ children: latexToMath(latex) })
@@ -244,8 +248,7 @@ export async function exportDocx(
   const imageParagraph = async (
     src: string,
     attrs: Record<string, any> | undefined,
-    align: 'left' | 'center' | 'right',
-    gapBefore: number
+    align: 'left' | 'center' | 'right'
   ): Promise<any | null> => {
     const ratio = typeof attrs?.width === 'number' ? attrs.width : 1
     const image = await imageRunFromDataUrl(src, contentWidthPx * Math.min(1, Math.max(0.1, ratio)), contentWidthPx)
@@ -255,7 +258,7 @@ export async function exportDocx(
     }
     return new Paragraph({
       alignment: alignment(align),
-      spacing: spacingBefore(gapBefore),
+      spacing: WORD_SPACING,
       children: [
         new ImageRun({
           data: image.data,
@@ -273,12 +276,7 @@ export async function exportDocx(
         missingImage += 1
         return []
       }
-      const paragraph = await imageParagraph(
-        src,
-        node.attrs,
-        alignOf(node.attrs?.align, 'center'),
-        countOf(node.attrs?.gapBefore)
-      )
+      const paragraph = await imageParagraph(src, node.attrs, alignOf(node.attrs?.align, 'center'))
       return paragraph ? [paragraph] : []
     }
 
@@ -293,7 +291,7 @@ export async function exportDocx(
       return [
         new Paragraph({
           alignment: alignment(alignOf(node.attrs?.align, 'center')),
-          spacing: spacingBefore(countOf(node.attrs?.gapBefore)),
+          spacing: WORD_SPACING,
           children: [run]
         })
       ]
@@ -301,7 +299,7 @@ export async function exportDocx(
 
     if (node.type !== 'paragraph') {
       const text = escapeNodeText(node).trim()
-      return text ? [new Paragraph({ children: [new TextRun({ text, font: FONT, size: baseSize })] })] : []
+      return text ? [new Paragraph({ spacing: WORD_SPACING, children: [new TextRun({ text, font: FONT, size: baseSize })] })] : []
     }
 
     const scale = sizeFactor(node.attrs?.size)
@@ -325,7 +323,7 @@ export async function exportDocx(
     return [
       new Paragraph({
         alignment: alignment(alignOf(node.attrs?.align, 'left')),
-        spacing: spacingBefore(countOf(node.attrs?.gapBefore)),
+        spacing: WORD_SPACING,
         indent: indent > 0 ? { firstLine: Math.round(indent * size * PT_TO_TWIPS) } : undefined,
         children
       })
@@ -348,7 +346,7 @@ export async function exportDocx(
 
     const paragraphs: any[] = [
       new Paragraph({
-        spacing: { before: Math.round(baseSize * PT_TO_TWIPS * 1.8), after: Math.round(baseSize * PT_TO_TWIPS * 0.4) },
+        spacing: WORD_SPACING,
         border: {
           top: { color: 'CBD5E1', style: BorderStyle.DASHED, size: 4, space: 4 }
         },
@@ -357,7 +355,7 @@ export async function exportDocx(
     ]
 
     if (imageOnly) {
-      const paragraph = await imageParagraph(question.answerImage as string, { width: 1 }, 'left', 0)
+      const paragraph = await imageParagraph(question.answerImage as string, { width: 1 }, 'left')
       if (paragraph) paragraphs.push(paragraph)
       return paragraphs
     }
@@ -370,7 +368,7 @@ export async function exportDocx(
         }
         try {
           const src = await cropAnswerImage(question.answerImage, block.bbox)
-          const paragraph = await imageParagraph(src, { width: block.width }, block.align, 0)
+          const paragraph = await imageParagraph(src, { width: block.width }, block.align)
           if (paragraph) paragraphs.push(paragraph)
         } catch {
           missingImage += 1
@@ -393,7 +391,7 @@ export async function exportDocx(
             else warnings.add(`答案公式无法导出：${piece.latex.slice(0, 40)}`)
           }
         }
-        if (children.length) paragraphs.push(new Paragraph({ children }))
+        if (children.length) paragraphs.push(new Paragraph({ spacing: WORD_SPACING, children }))
       }
     }
     return paragraphs
@@ -404,7 +402,7 @@ export async function exportDocx(
     children.push(
       new Paragraph({
         alignment: AlignmentType.CENTER,
-        spacing: { after: Math.round(baseSize * PT_TO_TWIPS * 0.5) },
+        spacing: WORD_SPACING,
         children: [new TextRun({ text: options.title.trim(), bold: true, size: 38, font: { ascii: FONT.ascii, eastAsia: '黑体' } })]
       })
     )
@@ -413,6 +411,7 @@ export async function exportDocx(
     children.push(
       new Paragraph({
         alignment: AlignmentType.CENTER,
+        spacing: WORD_SPACING,
         children: [new TextRun({ text: options.subtitle.trim(), size: 22, color: '64748B', font: FONT })]
       })
     )
@@ -420,7 +419,7 @@ export async function exportDocx(
   if (children.length) {
     children.push(
       new Paragraph({
-        spacing: { after: Math.round(baseSize * PT_TO_TWIPS) },
+        spacing: WORD_SPACING,
         border: { bottom: { color: 'CBD5E1', style: BorderStyle.SINGLE, size: 6, space: 6 } }
       })
     )
@@ -430,7 +429,7 @@ export async function exportDocx(
     const question = questions[i]
     onProgress?.({ done: i, total: questions.length })
     if (options.onePerPage && i > 0) {
-      children.push(new Paragraph({ children: [new PageBreak()] }))
+      children.push(new Paragraph({ spacing: WORD_SPACING, children: [new PageBreak()] }))
     }
 
     // 「原图导出」模式：已识别的题也强制走原图，只有该题没有原图时才退回排版内容
@@ -445,7 +444,10 @@ export async function exportDocx(
       }
       if (prefix && node.type !== 'paragraph') {
         children.push(
-          new Paragraph({ children: [new TextRun({ text: prefix.trim(), bold: true, font: FONT, size: baseSize })] })
+          new Paragraph({
+            spacing: WORD_SPACING,
+            children: [new TextRun({ text: prefix.trim(), bold: true, font: FONT, size: baseSize })]
+          })
         )
         prefix = ''
       }
@@ -460,9 +462,19 @@ export async function exportDocx(
         imageScale != null
       )
       if (fallback) {
+        // 原图题没有文字节点可挂题号：与排版题一致，在图片前单独给一行题号
+        if (options.showNumber) {
+          children.push(
+            new Paragraph({
+              spacing: WORD_SPACING,
+              children: [new TextRun({ text: `${i + 1}.`, bold: true, font: FONT, size: baseSize })]
+            })
+          )
+        }
         children.push(
           new Paragraph({
             alignment: AlignmentType.CENTER,
+            spacing: WORD_SPACING,
             children: [
               new ImageRun({
                 data: fallback.data,
@@ -491,7 +503,8 @@ export async function exportDocx(
       default: {
         document: {
           run: { font: FONT, size: baseSize },
-          paragraph: { spacing: { line: 360, after: 60 } }
+          // 行距统一 1.0，段前 / 段后为 0
+          paragraph: { spacing: WORD_SPACING }
         }
       }
     },

@@ -3,6 +3,7 @@ import type { KnowledgePoint, Mastery, Paper, Question, QuestionSource } from '.
 import { contextOf, emptySource, normalizeSource, sourceOfPaper } from '../utils/snapshot'
 import { todayKey } from '../utils/practice'
 import { state, ui } from './state'
+import { plainQuestionForStorage, prepareNewQuestion, prepareUpdatedQuestion, removeQuestionAssets } from './questionRepo'
 
 function withoutId<T extends { id: number }>(value: T): Omit<T, 'id'> {
   const { id: _ignored, ...rest } = value
@@ -83,11 +84,12 @@ export async function createQuestion(input: CreateQuestionInput): Promise<Questi
     mastery: input.mastery ?? 0,
     wrong_count: input.wrong_count ?? 1,
     last_wrong_at: input.last_wrong_at ?? todayKey(),
-    mastered_at: input.mastery === 2 ? input.mastered_at ?? todayKey() : undefined,
-    review: undefined,
-    starred: input.starred
+    mastered_at: input.mastery === 2 ? input.mastered_at ?? todayKey() : undefined
   }
-  const id = await db.put('questions', withoutId(question))
+  // 图片先落到 assets，题目记录只留 ref
+  await prepareNewQuestion(question)
+  const { id: _ignored, ...stored } = plainQuestionForStorage(question) as Record<string, unknown> & { id?: number }
+  const id = await db.put('questions', stored)
   question.id = id
   state.questions.push(question)
   return question
@@ -97,25 +99,29 @@ export async function createQuestion(input: CreateQuestionInput): Promise<Questi
 export async function updateQuestion(id: number, patch: Partial<Question>): Promise<void> {
   const index = state.questions.findIndex((q) => q.id === id)
   if (index < 0) return
-  const next: Question = { ...state.questions[index], ...patch, id }
+  const existing = state.questions[index]
+  const next: Question = { ...existing, ...patch, id }
   next.regions = toPlainRegions(next.regions)
   next.knowledge = [...next.knowledge]
   next.error_tags = [...(next.error_tags ?? [])]
   next.content = toPlainContent(next.content)
   next.answerBlocks = toPlainAnswerBlocks(next.answerBlocks)
   next.source = next.source && typeof next.source === 'object' ? { ...next.source } : normalizeSource(next, state.papers)
+  // 图片字段按 patch 意图处理：带 dataURL 就写入 assets，带空值就删资源，没带就沿用原 ref
+  await prepareUpdatedQuestion(next, existing, patch)
   state.questions[index] = next
-  // 浏览器后端用 IndexedDB，无法克隆 Vue 响应式代理（review 等嵌套对象）：
-  // 写库前统一转成纯 JSON，与桌面端 Rust 侧的行为保持一致
-  await db.put('questions', JSON.parse(JSON.stringify(next)) as Question)
+  // 浏览器后端用 IndexedDB，无法克隆 Vue 响应式代理（source/content 等嵌套对象）：
+  // 落库对象统一转纯 JSON，并且不带内联图片 dataURL
+  await db.put('questions', plainQuestionForStorage(next) as unknown as Question)
 }
 
 export async function deleteQuestion(id: number): Promise<void> {
+  const target = state.questions.find((q) => q.id === id)
+  if (target) await removeQuestionAssets(target)
   state.questions = state.questions.filter((q) => q.id !== id)
   await db.remove('questions', id)
   if (ui.activeQuestionId === id) ui.activeQuestionId = null
   ui.exportIds = ui.exportIds.filter((x) => x !== id)
-  ui.reviewIds = ui.reviewIds.filter((x) => x !== id)
 }
 
 /** 批量更新（批量改错因/掌握度/学员归属时用） */
@@ -123,7 +129,7 @@ export async function updateQuestions(ids: number[], patch: Partial<Question>): 
   for (const id of ids) await updateQuestion(id, patch)
 }
 
-/** 统一修改单题掌握度（不启用自动复习排程；转为已掌握时记 mastered_at） */
+/** 统一修改单题掌握度（转为已掌握时记 mastered_at） */
 export async function setQuestionMastery(
   id: number,
   mastery: Mastery,
@@ -134,7 +140,6 @@ export async function setQuestionMastery(
   const today = todayKey()
   const patch: Partial<Question> = {
     mastery,
-    review: undefined,
     mastered_at: mastery === 2 ? question.mastered_at || today : undefined
   }
   if (mastery !== 2 && options.countWrong) {

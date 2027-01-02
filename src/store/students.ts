@@ -17,8 +17,6 @@ export async function createStudent(input: {
   guardian?: string
   contact?: string
   note?: string
-  /** 下次上课日 YYYY-MM-DD */
-  next_lesson_at?: string
 }): Promise<Student> {
   const student: Student = {
     id: 0,
@@ -29,7 +27,6 @@ export async function createStudent(input: {
     guardian: input.guardian,
     contact: input.contact,
     note: input.note,
-    next_lesson_at: input.next_lesson_at?.trim() || undefined,
     archived: false,
     created_at: new Date().toISOString()
   }

@@ -37,6 +37,7 @@ export class WebdavError extends Error {
     | 'conflict'
     | 'locked'
     | 'space'
+    | 'too-large'
     | 'timeout'
     | 'network'
     | 'tls'
@@ -160,6 +161,9 @@ function mapStatus(status: number): WebdavError | null {
   if (status === 409) return new WebdavError('conflict', '远端目录结构冲突：目标目录可能不存在', status)
   if (status === 412) return new WebdavError('conflict', '远端文件已被其他设备改动', status)
   if (status === 423) return new WebdavError('locked', '远端文件被锁定，请稍后重试', status)
+  if (status === 413) {
+    return new WebdavError('too-large', '上传内容过大，被服务器拒绝（HTTP 413）：服务端限制了单次上传大小', status)
+  }
   if (status === 507) return new WebdavError('space', '远端存储空间不足', status)
   if (status === 429) return new WebdavError('server', '请求过于频繁，被服务器限流，请稍后再试', status)
   if (status >= 500) return new WebdavError('server', `服务器内部错误（HTTP ${status}）`, status)
@@ -197,6 +201,9 @@ export function createTransport(options: { insecure?: boolean; timeoutMs?: numbe
           const [code, message] = text.split('|')
           if (code === 'timeout') {
             throw new WebdavError('timeout', `连接超时（${Math.round(timeoutMs / 1000)} 秒）：服务器没有响应`)
+          }
+          if (code === 'too-large') {
+            throw new WebdavError('too-large', message || '同步内容过大，超出单次上传上限')
           }
           if (code === 'connect') throw new WebdavError('network', message || '无法连接到服务器：检查地址、端口与网络')
           if (code === 'redirect') throw new WebdavError('network', '服务器重定向次数过多，请直接填写最终地址')
@@ -257,6 +264,8 @@ export function describeWebdavError(error: unknown): { title: string; hint: stri
       conflict: '可能是另一台设备刚同步过，稍等片刻再点一次同步即可',
       locked: '文件被其他程序占用，稍后重试',
       space: '清理网盘空间，或换一个容量更充足的目录',
+      'too-large':
+        '本次上传的内容超过服务端允许的大小：可调大网盘或反向代理的单次上传上限（如 nginx 的 client_max_body_size、Nextcloud 上传限制），或压缩 / 减少题库里的图片后再同步',
       timeout: '先在浏览器或 curl 里打开同一地址确认能通；题库较大时把设置里的「请求超时」调到 120 秒，或换稳定网络（有线/近路由）重试',
       network: '确认地址能在外网访问；若服务器用自签名证书，可勾选「忽略证书校验」',
       tls: '证书不被信任，可在高级选项里勾选「忽略证书校验」后重试',

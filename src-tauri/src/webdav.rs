@@ -12,8 +12,10 @@ use reqwest::blocking::Client;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 
-/// 请求体上限：快照含题目图片，几万道题也就几十 MB；超过 64MB 直接拒绝，避免内存翻倍
-const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// 单次请求体上限：同步快照把题目原图 / 答案图内联成 dataURL，题库大了会有几十上百 MB。
+/// 客户端的这张快照能把 184 题（图片约 49MB）放大到约 70MB，所以上限放宽到 256MB，
+/// 仍保留上限避免超大请求把内存翻倍后直接拖垮进程；超过时提示精简题库。
+const MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
 // 前端一定会显式传 timeoutMs（设置里可选 30/60/120 秒），这里只是兜底；
 // 30 秒对「整份含图片的快照」偏紧，兜底放宽到 60 秒
 const DEFAULT_TIMEOUT_MS: u64 = 60_000;
@@ -48,6 +50,29 @@ fn fail(code: &str, message: impl std::fmt::Display) -> String {
     format!("{code}|{message}")
 }
 
+/// 解码 base64 请求体并检查单次上限。
+/// 超限归到 `too-large`，前端会给出「精简题库 / 调大服务器上传上限」的提示，而不是笼统的网络错误。
+fn decode_body_with_limit(text: &str, limit: usize) -> Result<Vec<u8>, String> {
+    let bytes = STANDARD
+        .decode(text.as_bytes())
+        .map_err(|e| fail("request", format!("请求体编码不正确：{e}")))?;
+    if bytes.len() > limit {
+        return Err(fail(
+            "too-large",
+            format!(
+                "请求体过大（{} MB，单次上限 {} MB）：请压缩题目图片或拆分题库后再同步",
+                bytes.len() / 1_048_576,
+                limit / 1_048_576
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn decode_body(text: &str) -> Result<Vec<u8>, String> {
+    decode_body_with_limit(text, MAX_BODY_BYTES)
+}
+
 fn send_blocking(request: WebdavRequest) -> Result<WebdavResponse, String> {
     let timeout = Duration::from_millis(request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).clamp(1_000, 600_000));
     let method = Method::from_bytes(request.method.trim().to_uppercase().as_bytes())
@@ -62,15 +87,7 @@ fn send_blocking(request: WebdavRequest) -> Result<WebdavResponse, String> {
         .map_err(|e| fail("connect", format!("初始化网络客户端失败：{e}")))?;
 
     let body = match request.body_base64 {
-        Some(text) if !text.is_empty() => {
-            let bytes = STANDARD
-                .decode(text.as_bytes())
-                .map_err(|e| fail("request", format!("请求体编码不正确：{e}")))?;
-            if bytes.len() > MAX_BODY_BYTES {
-                return Err(fail("request", format!("请求体过大（{} MB），请拆分题库后再同步", bytes.len() / 1048576)));
-            }
-            Some(bytes)
-        }
+        Some(text) if !text.is_empty() => Some(decode_body(&text)?),
         _ => None,
     };
 
@@ -124,4 +141,34 @@ pub async fn webdav_request(request: WebdavRequest) -> Result<WebdavResponse, St
     tauri::async_runtime::spawn_blocking(move || send_blocking(request))
         .await
         .map_err(|e| fail("request", format!("网络线程异常：{e}")))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_small_body() {
+        assert_eq!(decode_body("aGVsbG8=").unwrap(), b"hello");
+    }
+
+    #[test]
+    fn rejects_invalid_base64_as_request_error() {
+        let err = decode_body("@@@").unwrap_err();
+        assert!(err.starts_with("request|"), "{err}");
+    }
+
+    #[test]
+    fn body_over_limit_reports_too_large_with_cap() {
+        // "aGVsbG8=" 解码后 5 字节，限制 4 字节即触发；用 4MB 当“上限”避免真实分配
+        let err = decode_body_with_limit("aGVsbG8=", 4).unwrap_err();
+        assert!(err.starts_with("too-large|"), "{err}");
+        assert!(err.contains("请求体过大"), "{err}");
+        assert!(err.contains("上限"), "{err}");
+    }
+
+    #[test]
+    fn default_cap_allows_snapshots_up_to_256mb() {
+        assert_eq!(MAX_BODY_BYTES, 256 * 1024 * 1024);
+    }
 }

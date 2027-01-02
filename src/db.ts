@@ -12,11 +12,11 @@ import type {
 } from './types'
 
 const DB_NAME = 'cuoti'
-const DB_VERSION = 2
+const DB_VERSION = 3
 const desktop = isTauri()
 
 /** 桌面版走 SQLite（Rust 侧 records 表），浏览器开发模式走 IndexedDB */
-const OBJECT_STORES = ['papers', 'questions', 'knowledge', 'students', 'sessions', 'attempts', 'files', 'settings']
+const OBJECT_STORES = ['papers', 'questions', 'knowledge', 'students', 'sessions', 'attempts', 'files', 'assets', 'settings']
 
 let dbPromise: Promise<IDBDatabase> | null = null
 
@@ -30,6 +30,11 @@ function open(): Promise<IDBDatabase> {
         if (db.objectStoreNames.contains(name)) continue
         if (name === 'files') {
           db.createObjectStore(name, { keyPath: 'paper_id' })
+          continue
+        }
+        // 题目图片等按名称索引的资源；与桌面端 SQLite 的 assets 表对应
+        if (name === 'assets') {
+          db.createObjectStore(name, { keyPath: 'name' })
           continue
         }
         if (name === 'settings') {
@@ -90,10 +95,58 @@ export const db = {
   },
   async clear(storeName: string): Promise<void> {
     if (desktop) {
-      await invoke<void>('store_clear', { store: storeName })
+      // 桌面端 `files` 与 `assets` 都落在 SQLite 的 assets 表里
+      await invoke<void>('store_clear', { store: storeName === 'assets' ? 'files' : storeName })
       return
     }
     await tx(storeName, 'readwrite', (s) => s.clear())
+  }
+}
+
+/** 资源行：图片等二进制内容以 base64 存库，桌面端与浏览器端格式一致 */
+export interface AssetRow {
+  name: string
+  mime: string
+  label: string
+  /** base64 编码的原始字节 */
+  data: string
+}
+
+/**
+ * 通用资源存取（题目原图 / 答案图等）。
+ * 桌面端走 Rust `asset_*` 命令读写 SQLite `assets` 表；浏览器开发模式走 IndexedDB `assets`。
+ */
+export const assets = {
+  async put(row: AssetRow): Promise<void> {
+    if (desktop) {
+      await invoke<void>('asset_put', {
+        name: row.name,
+        mime: row.mime,
+        label: row.label,
+        dataBase64: row.data
+      })
+      return
+    }
+    await db.put('assets', row)
+  },
+  async get(name: string): Promise<AssetRow | undefined> {
+    if (desktop) {
+      const row = await invoke<AssetRow | null>('asset_get', { name })
+      return row ?? undefined
+    }
+    return db.get<AssetRow>('assets', name)
+  },
+  async remove(name: string): Promise<void> {
+    if (desktop) {
+      await invoke<void>('asset_remove', { name })
+      return
+    }
+    await db.remove('assets', name)
+  },
+  async list(prefix: string): Promise<AssetRow[]> {
+    if (desktop) return invoke<AssetRow[]>('asset_list', { prefix })
+    const rows = await db.getAll<AssetRow>('assets')
+    return rows.filter((row) => row.name.startsWith(prefix))
   }
 }
 

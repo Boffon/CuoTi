@@ -5,6 +5,7 @@ import ContentEditor from '../components/ContentEditor.vue'
 import type { ContentDoc, ContentNode, ExportOptions, Question } from '../types'
 import { loadImage } from './image'
 import { hasContentDoc } from './layout'
+import { ensureQuestionImages } from './questionImages'
 import { renderMathText } from './mathText'
 import { normalizeNumberedList } from './text'
 
@@ -66,6 +67,7 @@ function withTimeout<T>(task: Promise<T>, ms: number, message: string): Promise<
  * 3) 整张答案原图（图片题，完全不依赖识别结果）。
  */
 async function buildAnswerSection(question: Question, baseFontPx: number): Promise<HTMLElement | null> {
+  await ensureQuestionImages([question])
   const blocks = question.answerBlocks ?? []
   const text = question.answer.trim()
   if (!blocks.length && !text && !question.answerImage) return null
@@ -154,6 +156,7 @@ export async function renderAnswerBlock(
   widthPx: number,
   baseFontPx: number
 ): Promise<HTMLCanvasElement | null> {
+  await ensureQuestionImages([question])
   const { sandbox, host } = createOffscreenHost(widthPx, baseFontPx)
   try {
     const section = await buildAnswerSection(question, baseFontPx)
@@ -271,6 +274,7 @@ function cropFigure(source: HTMLImageElement, bbox: unknown): string {
  * 有效的图片按需降采样；加载失败的用原题图 + bbox 重新裁剪；仍无法还原的直接省略，避免出现占位块。
  */
 async function prepareContent(question: Question): Promise<ContentDoc> {
+  await ensureQuestionImages([question])
   const doc = JSON.parse(JSON.stringify(question.content)) as ContentDoc
   const nodes = doc.content ?? []
   let sourceImage: HTMLImageElement | null = null
@@ -387,6 +391,7 @@ export async function renderQuestionBlock(
   widthPx: number,
   baseFontPx: number
 ): Promise<RenderQuestionResult> {
+  await ensureQuestionImages([question])
   if (!hasContentDoc(question.content)) return { canvas: null, error: '没有可排版的题目文档内容' }
 
   const { sandbox, host } = createOffscreenHost(widthPx, baseFontPx)

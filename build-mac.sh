@@ -159,7 +159,7 @@ rm -rf "$STAGE"
 
 # ---------- 结果 ----------
 echo
-grn "==> 构建完成（目标：$TARGET，架构：${FINAL_ARCH}）"
+grn "==> 构建完成（目标：${TARGET}，架构：${FINAL_ARCH}）"
 ls -lh "$DMG_PATH"
 du -sh "$APP_PATH"
 

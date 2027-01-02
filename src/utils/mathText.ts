@@ -14,17 +14,27 @@ export function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string)
 }
 
-function renderFormula(latex: string, display: boolean): string {
+/** 公式渲染缓存：卡片列表一次会渲染几十个公式，重复的公式直接复用 HTML */
+const formulaCache = new Map<string, string>()
+
+function renderFormula(latex: string, display: boolean, raw?: string): string {
   const value = latex.trim()
   if (!value) return ''
+  const key = `${display ? 'D' : 'I'}:${value}`
+  const cached = formulaCache.get(key)
+  if (cached != null) return cached
   try {
-    return katex.renderToString(value, {
+    const html = katex.renderToString(value, {
       displayMode: display,
       throwOnError: true,
       strict: 'ignore'
     })
+    if (formulaCache.size > 800) formulaCache.clear()
+    formulaCache.set(key, html)
+    return html
   } catch {
-    return escapeHtml(latex)
+    // 公式格式异常：降级显示原文（带原始定界符，如 $\frac{1}{$），且不影响其余内容渲染
+    return escapeHtml(raw ?? latex)
   }
 }
 
@@ -126,7 +136,7 @@ function renderInline(text: string): string {
     if (match.index > lastIndex) result += renderPlain(text.slice(lastIndex, match.index))
     const display = match[1] != null || match[2] != null
     const latex = match[1] ?? match[2] ?? match[3] ?? match[4] ?? ''
-    result += renderFormula(latex, display)
+    result += renderFormula(latex, display, match[0])
     lastIndex = match.index + match[0].length
   }
   if (lastIndex < text.length) result += renderPlain(text.slice(lastIndex))
@@ -148,4 +158,74 @@ export function renderMathText(input: string): string {
     .split('\n')
     .map((line) => renderLine(line))
     .join('<br>')
+}
+
+export interface MathSnippetOptions {
+  /** 截断长度（按原文字符数计）：只截断普通文本，不切断公式；不传则不截断 */
+  maxLength?: number
+  /** 普通文本片段的转义 + 高亮（由调用方负责 HTML 转义，入参是未转义的纯文本） */
+  highlight?: (plain: string) => string
+  /** 截断时追加的省略号，默认「…」 */
+  ellipsis?: string
+}
+
+/**
+ * 错题本卡片 / 摘要用的公式渲染：
+ * - 只把成对定界符包起来的公式（$...$、$$...$$、\(...\)、\[...\]）渲染为 KaTeX，
+ *   其余文本原样转义保留（可叠加关键词高亮）；
+ * - 卡片里一律按行内公式渲染（$$...$$ 也不产生块级 .katex-display），不撑破行数截断与卡片布局；
+ * - 截断不切断公式：落点在公式中间时带上整个公式；
+ * - 公式语法错误时降级显示带定界符的原文，绝不抛错影响页面渲染。
+ */
+export function renderMathSnippet(input: string, options: MathSnippetOptions = {}): string {
+  const text = (input ?? '').replace(/\r\n/g, '\n')
+  if (!text.trim()) return ''
+  const maxLength = options.maxLength
+  const ellipsis = options.ellipsis ?? '…'
+  const textHtml = (piece: string): string => (options.highlight ? options.highlight(piece) : escapeHtml(piece))
+
+  type Piece = { kind: 'text' | 'math'; value: string; raw: string }
+  const pieces: Piece[] = []
+  let lastIndex = 0
+  DELIMITER_PATTERN.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = DELIMITER_PATTERN.exec(text))) {
+    if (match.index > lastIndex) {
+      const plain = text.slice(lastIndex, match.index)
+      pieces.push({ kind: 'text', value: plain, raw: plain })
+    }
+    const latex = match[1] ?? match[2] ?? match[3] ?? match[4] ?? ''
+    pieces.push({ kind: 'math', value: latex, raw: match[0] })
+    lastIndex = match.index + match[0].length
+  }
+  if (lastIndex < text.length) {
+    const plain = text.slice(lastIndex)
+    pieces.push({ kind: 'text', value: plain, raw: plain })
+  }
+
+  let html = ''
+  let consumed = 0
+  let truncated = false
+  for (const piece of pieces) {
+    if (maxLength != null && consumed >= maxLength) {
+      truncated = true
+      break
+    }
+    if (piece.kind === 'math') {
+      // 卡片内统一行内显示：避免块级公式破坏 -webkit-line-clamp 布局
+      html += renderFormula(piece.value, false, piece.raw)
+      consumed += piece.raw.length
+      continue
+    }
+    if (maxLength != null && consumed + piece.value.length > maxLength) {
+      const keep = Math.max(0, maxLength - consumed)
+      html += textHtml(piece.value.slice(0, keep))
+      consumed += keep
+      truncated = true
+      break
+    }
+    html += textHtml(piece.value)
+    consumed += piece.value.length
+  }
+  return truncated ? `${html}${escapeHtml(ellipsis)}` : html
 }

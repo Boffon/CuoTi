@@ -1,7 +1,9 @@
-import { db, repositories } from '../../db'
+import { db } from '../../db'
 import { state } from '../../store/state'
+import { migrateInlineQuestionImages, releaseImageAsset, removeQuestionAssets } from '../../store/questionRepo'
+import { QUESTION_IMAGE_FIELDS, imageRefOf, readImageAsset, writeImageAsset } from '../questionImages'
 import { newUid, plain } from './snapshot'
-import type { SyncBaseline, SyncLocalData, SyncPlan, SyncPort, SyncRow, SyncSettingsBlob, SyncStore } from './types'
+import type { SyncBaseline, SyncLocalData, SyncPlan, SyncPort, SyncRow, SyncStore } from './types'
 import { SYNC_STORES } from './types'
 
 export const BASELINE_KEY = 'sync-baseline'
@@ -16,10 +18,12 @@ export interface SyncRepo {
   rows(store: SyncStore): AnyRow[]
   put(store: SyncStore, row: Record<string, any>): Promise<number>
   remove(store: SyncStore, id: number): Promise<void>
-  patchSettings(patch: SyncSettingsBlob): Promise<void>
   getBaseline(): Promise<SyncBaseline | null>
   putBaseline(baseline: SyncBaseline): Promise<void>
-  readSettings(): SyncSettingsBlob
+  /** 读取一张本地题目图片（dataURL）；不存在返回 null */
+  readAsset(ref: string): Promise<string | null>
+  /** 写入一张本地题目图片（dataURL）；已存在可跳过 */
+  writeAsset(ref: string, dataUrl: string): Promise<void>
 }
 
 function ref(index: Record<SyncStore, Map<string, number>>, store: SyncStore, uid: unknown): number | null {
@@ -156,14 +160,13 @@ export function createSyncPort(repo: SyncRepo): SyncPort {
         papers: repo.rows('papers') as SyncLocalData['papers'],
         questions: repo.rows('questions') as SyncLocalData['questions'],
         sessions: repo.rows('sessions') as SyncLocalData['sessions'],
-        attempts: repo.rows('attempts') as SyncLocalData['attempts'],
-        settings: repo.readSettings()
+        attempts: repo.rows('attempts') as SyncLocalData['attempts']
       }
     },
 
     async apply(plan: SyncPlan): Promise<void> {
       const index = buildIndex()
-      const { deletes, upserts, settings } = plan.mutations
+      const { deletes, upserts } = plan.mutations
 
       // 1) 删除：先子后父，逐类清理引用，避免留下悬空外键
       const deleteOrder: SyncStore[] = ['attempts', 'sessions', 'questions', 'papers', 'knowledge', 'students']
@@ -223,32 +226,66 @@ export function createSyncPort(repo: SyncRepo): SyncPort {
         await repo.put('knowledge', plain(local))
       }
 
-      if (settings) await repo.patchSettings(settings)
     },
 
     readBaseline: () => repo.getBaseline(),
 
     async writeBaseline(baseline: SyncBaseline): Promise<void> {
       await repo.putBaseline(plain(baseline))
-    }
+    },
+
+    readAsset: (ref) => repo.readAsset(ref),
+    writeAsset: (ref, dataUrl) => repo.writeAsset(ref, dataUrl)
   }
 }
 
-/** 桌面 / 浏览器共用：读写真实数据库（SQLite 或 IndexedDB） */
-export const dbSyncPort: SyncPort = createSyncPort({
+const basePort = createSyncPort({
   rows: (store) => state[store] as unknown as AnyRow[],
-  put: (store, row) => db.put(store, row),
-  remove: (store, id) => db.remove(store, id),
-  patchSettings: async (patch) => {
-    state.settings = { ...state.settings, ...patch }
-    await repositories.saveSettings(plain(state.settings))
+  put: async (store, row) => {
+    // 远端整行覆盖题目时，旧图片 ref 被替换或移除：清掉不再被引用的资源，避免留下孤儿图片。
+    // 仍被其他题目共用（旧版快照迁移出来的同图）时只解除本行引用。
+    if (store === 'questions' && typeof row.id === 'number') {
+      const existing = state.questions.find((item) => item.id === row.id)
+      if (existing) {
+        for (const field of QUESTION_IMAGE_FIELDS) {
+          const oldRef = imageRefOf(existing, field)
+          const nextRef = row[field === 'image' ? 'imageRef' : 'answerImageRef']
+          if (oldRef && nextRef !== oldRef) await releaseImageAsset(oldRef, existing.id)
+        }
+      }
+    }
+    return db.put(store, row)
+  },
+  remove: async (store, id) => {
+    // 题目被同步删除时，一并清理它的图片资源
+    if (store === 'questions') {
+      const question = state.questions.find((item) => item.id === id)
+      if (question) await removeQuestionAssets(question)
+    }
+    await db.remove(store, id)
   },
   getBaseline: () => db.get<{ key: string; value: SyncBaseline }>('settings', BASELINE_KEY).then((row) => row?.value ?? null),
   putBaseline: async (baseline) => {
     await db.put('settings', { key: BASELINE_KEY, value: baseline })
   },
-  readSettings: () => ({
-    lessonIntervalDays: state.settings.lessonIntervalDays,
-    reviewLessonSteps: state.settings.reviewLessonSteps
-  })
+  readAsset: (ref) => readImageAsset(ref),
+  writeAsset: (ref, dataUrl) => writeImageAsset(ref, dataUrl)
 })
+
+/** 桌面 / 浏览器共用：读写真实数据库（SQLite 或 IndexedDB） */
+export const dbSyncPort: SyncPort = {
+  async read() {
+    // 快照 v2 只带图片引用：先把仍内联在题目行里的旧图搬进 assets，保证每道题都有 imageRef
+    await migrateInlineQuestionImages()
+    return basePort.read()
+  },
+  async apply(plan) {
+    await basePort.apply(plan)
+    // 写回后给题目挂回惰性图片 getter（图片已由引擎在 apply 前写入 assets）
+    await migrateInlineQuestionImages()
+  },
+  readAsset: (ref) => basePort.readAsset(ref),
+  writeAsset: (ref, dataUrl) => basePort.writeAsset(ref, dataUrl),
+  readBaseline: () => basePort.readBaseline(),
+  writeBaseline: (baseline) => basePort.writeBaseline(baseline)
+}

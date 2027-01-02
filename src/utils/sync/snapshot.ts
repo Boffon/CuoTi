@@ -1,4 +1,4 @@
-import type { SyncLocalData, SyncRow, SyncSnapshot, SyncStore, SyncSettingsBlob } from './types'
+import type { SyncLocalData, SyncRow, SyncSnapshot, SyncStore } from './types'
 import { SYNC_STORES } from './types'
 import { hashValue, stableStringify } from './stable'
 
@@ -13,7 +13,7 @@ export function newUid(): string {
 export function emptySnapshot(deviceId: string): SyncSnapshot {
   return {
     format: 'cuoti-sync',
-    version: 1,
+    version: 2,
     deviceId,
     createdAt: new Date().toISOString(),
     counts: {},
@@ -22,8 +22,7 @@ export function emptySnapshot(deviceId: string): SyncSnapshot {
     papers: [],
     questions: [],
     sessions: [],
-    attempts: [],
-    settings: null
+    attempts: []
   }
 }
 
@@ -46,7 +45,7 @@ export function toCanonical(data: SyncLocalData, deviceId: string): SyncSnapshot
 
   const snapshot: SyncSnapshot = {
     format: 'cuoti-sync',
-    version: 1,
+    version: 2,
     deviceId,
     createdAt: new Date().toISOString(),
     counts: {},
@@ -63,14 +62,29 @@ export function toCanonical(data: SyncLocalData, deviceId: string): SyncSnapshot
       return { uid: row.uid!, ...plain(rest), studentUid: ref(studentUid, student_id) }
     }),
     questions: data.questions.map((row) => {
-      const { id, paper_id, student_id, source, ...rest } = row
-      const sourceRest = source ? plain({ ...source }) : null
-      const paperIdInSource = source?.paper_id ?? null
+      // v2：快照不再内联图片 dataURL（旧版整份 70MB 的根源），只带外置资源引用
+      // imageRef / answerImageRef；原图与答案图由同步引擎按引用单独上传、下载。
+      // 注意不能直接解构 row.image：题目对象上的 image / answerImage 是不可枚举的惰性 getter，
+      // 直接取值会把整库原图读进内存；plain(row)（JSON 克隆）只读可枚举属性，天然跳过它们。
+      const copied = plain(row) as unknown as Record<string, unknown>
+      const { id, paper_id, student_id, source, ...rest } = copied as {
+        id?: number
+        paper_id?: number | null
+        student_id?: number | null
+        source?: Record<string, unknown> | null
+        [key: string]: unknown
+      }
+      void id
+      delete rest.image
+      delete rest.answerImage
+      const sourceRest = source && typeof source === 'object' ? (plain(source) as Record<string, unknown>) : null
+      const paperIdInSource =
+        sourceRest && typeof sourceRest.paper_id === 'number' ? (sourceRest.paper_id as number) : null
       return {
         uid: row.uid!,
-        ...plain(rest),
-        paperUid: ref(paperUid, paper_id),
-        studentUid: ref(studentUid, student_id),
+        ...rest,
+        paperUid: ref(paperUid, paper_id ?? null),
+        studentUid: ref(studentUid, student_id ?? null),
         source: sourceRest
           ? { ...sourceRest, paper_id: null, sourcePaperUid: ref(paperUid, paperIdInSource) }
           : null
@@ -94,8 +108,7 @@ export function toCanonical(data: SyncLocalData, deviceId: string): SyncSnapshot
         questionUid: ref(questionUid, question_id),
         studentUid: ref(studentUid, student_id)
       }
-    }),
-    settings: plain(data.settings) as SyncSettingsBlob
+    })
   }
 
   snapshot.counts = countsOf(snapshot)
@@ -156,7 +169,9 @@ export function parseSnapshot(input: unknown): SyncSnapshot {
   if (raw.format !== 'cuoti-sync') {
     throw new SnapshotFormatError('远端文件不是知错同步快照（format 不匹配）')
   }
-  if (Number(raw.version) !== 1) {
+  // v1：图片内联在题目行里的旧快照（合并时会自动迁移成 v2 引用）；v2：图片为单独资源文件
+  const version = Number(raw.version)
+  if (version !== 1 && version !== 2) {
     throw new SnapshotFormatError(`远端快照版本 ${String(raw.version)} 不受支持，请升级应用`)
   }
 
@@ -180,9 +195,6 @@ export function parseSnapshot(input: unknown): SyncSnapshot {
     snapshot[store] = kept
   }
 
-  const settings = raw.settings
-  snapshot.settings =
-    settings && typeof settings === 'object' ? (plain(settings) as SyncSettingsBlob) : null
   snapshot.counts = countsOf(snapshot)
   return snapshot
 }
@@ -192,8 +204,6 @@ export function indexOf(snapshot: SyncSnapshot): Record<SyncStore, Map<string, S
   for (const store of SYNC_STORES) index[store] = new Map(snapshot[store].map((row) => [row.uid, row]))
   return index
 }
-
-export const SETTINGS_UID = 'app-settings'
 
 /**
  * 两组逐行哈希是否完全一致（用来判断「远端已经是同一份数据」，
@@ -225,7 +235,6 @@ export function hashesOf(snapshot: SyncSnapshot): Record<string, Record<string, 
     for (const row of snapshot[store]) bucket[row.uid] = hashValue(row)
     hashes[store] = bucket
   }
-  hashes.settings = snapshot.settings ? { [SETTINGS_UID]: hashValue(snapshot.settings) } : {}
   return hashes
 }
 

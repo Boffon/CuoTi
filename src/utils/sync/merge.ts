@@ -1,6 +1,6 @@
 import type { SyncBaseline, SyncConflict, SyncMutations, SyncPlan, SyncReport, SyncRow, SyncSnapshot, SyncStore } from './types'
 import { SYNC_STORES, SYNC_STORE_LABELS } from './types'
-import { SETTINGS_UID, countsOf, emptySnapshot, hashesOf } from './snapshot'
+import { countsOf, emptySnapshot, hashesOf } from './snapshot'
 import { hashValue } from './stable'
 
 /** 冲突/删除提示里给人看的名字 */
@@ -19,9 +19,9 @@ function labelOf(store: SyncStore, row: SyncRow): string {
     case 'knowledge':
       return text(row.name, 12) || `知识点 ${text(row.uid, 8)}`
     case 'sessions':
-      return text(row.title, 16) || `练习 ${text(row.uid, 8)}`
+      return text(row.title, 16) || `重做单 ${text(row.uid, 8)}`
     default:
-      return text(row.created_at, 16) || `作答 ${text(row.uid, 8)}`
+      return text(row.created_at, 16) || `登记 ${text(row.uid, 8)}`
   }
 }
 
@@ -106,7 +106,7 @@ export function planMerge(
     merged.counts = countsOf(merged)
     return {
       merged,
-      mutations: { upserts: [], deletes: [], settings: merged.settings },
+      mutations: { upserts: [], deletes: [] },
       report: emptyReport()
     }
   }
@@ -119,7 +119,7 @@ export function planMerge(
 
   const merged = emptySnapshot(local.deviceId)
   merged.createdAt = new Date().toISOString()
-  const mutations: SyncMutations = { upserts: [], deletes: [], settings: null }
+  const mutations: SyncMutations = { upserts: [], deletes: [] }
 
   for (const store of SYNC_STORES) {
     const lmap = new Map(local[store].map((row) => [row.uid, row]))
@@ -200,31 +200,6 @@ export function planMerge(
     }
 
     merged[store] = kept
-  }
-
-  // 设置项整体作为一个「行」参与同样的三方判断
-  const localHash = local.settings ? localHashes.settings[SETTINGS_UID] : undefined
-  const remoteHash = remote.settings ? remoteHashes.settings[SETTINGS_UID] : undefined
-  const baseHash = base.settings?.[SETTINGS_UID]
-  if (local.settings && remote.settings) {
-    const localChanged = localHash !== baseHash
-    const remoteChanged = remoteHash !== baseHash
-    if (remoteChanged && !localChanged) {
-      merged.settings = remote.settings
-      mutations.settings = remote.settings
-    } else if (localChanged && remoteChanged && localHash !== remoteHash) {
-      merged.settings = local.settings
-      conflicts.push({ store: 'settings', uid: SETTINGS_UID, label: '复习节奏', resolution: 'local-wins' })
-    } else {
-      merged.settings = local.settings
-      mutations.settings = local.settings
-    }
-  } else if (local.settings) {
-    merged.settings = local.settings
-    mutations.settings = local.settings
-  } else if (remote.settings) {
-    merged.settings = remote.settings
-    mutations.settings = remote.settings
   }
 
   report.conflicts = conflicts

@@ -32,8 +32,6 @@ export interface Student {
   guardian?: string
   contact?: string
   note?: string
-  /** 下次上课日 YYYY-MM-DD；到期判定以它为准，未填则按最近一次练习推算 */
-  next_lesson_at?: string
   /** 归档后不在默认列表出现，历史错题仍可查 */
   archived: boolean
   created_at: string
@@ -132,38 +130,33 @@ export const MASTERY_META: Record<Mastery, { label: string; short: string; class
   2: { label: '已掌握', short: '会', className: 'mastery-2' }
 }
 
-/** 复习排程（艾宾浩斯）：答错回退到 stage 0，答对逐级拉长间隔 */
-export interface ReviewPlan {
-  /** 当前阶段，0 表示刚错、待首次复习 */
-  stage: number
-  /** 距上次结果的间隔天数 */
-  interval_days: number
-  /** 下次复习日期 YYYY-MM-DD */
-  next_at: string
-  /** 最近一次复习日期 */
-  last_at?: string
-  /** 累计复习次数 */
-  reviewed_times: number
-}
-
 export interface Question {
   id: number
   /** 跨设备同步身份键；首次同步时生成并固化，之后不再变化 */
   uid?: string
+  /**
+   * 同源题目标识：由「设置到其他学员」批量生成的副本都携带原题的 uid，
+   * 用于判断某学员是否已拥有同一道题（重复设置时跳过）；原题本身不填。
+   */
+  origin_uid?: string
   /** 弱引用，可为 null（独立错题 / 试卷已删除） */
   paper_id: number | null
   /** 归属学员，可为 null（历史数据未迁移时不阻塞） */
   student_id: number | null
   /** 来源快照，唯一分类依据 */
   source: QuestionSource
-  /** 题目图片（dataURL，多区域时纵向拼接） */
+  /** 题目图片（dataURL，多区域时纵向拼接）。内存中按需从 assets 加载；落库只存 imageRef */
   image: string
+  /** 题目图片在 assets 里的键（落库字段；旧数据可能仍内联在 image 里） */
+  imageRef?: string
   regions: Region[]
   /** 题干纯文本（用于搜索、AI 分析与导出兜底） */
   text: string
   answer: string
   /** 参考答案原图（压缩后的 dataURL）；识别成文字后仍保留备查 */
   answerImage?: string
+  /** 答案原图在 assets 里的键（落库字段；旧数据可能仍内联在 answerImage 里） */
+  answerImageRef?: string
   /** 参考答案结构化块（文字 + 图片），answer 由其派生；旧数据无此字段 */
   answerBlocks?: AnswerBlock[]
   /** 难度 1-5 */
@@ -190,10 +183,6 @@ export interface Question {
   last_wrong_at?: string
   /** 标记为已掌握的日期 YYYY-MM-DD，用于统计攻克进度 */
   mastered_at?: string
-  /** @deprecated 旧版复习排程，保留字段兼容老数据与同步 */
-  review?: ReviewPlan
-  /** 重点标记，练习组卷时可优先选 */
-  starred?: boolean
 }
 
 export interface KnowledgePoint {
@@ -239,9 +228,6 @@ export interface Attempt {
   question_id: number
   student_id: number | null
   result: AttemptResult
-  /** 作答耗时（毫秒） */
-  duration_ms: number
-  answer_text?: string
   created_at: string
 }
 
@@ -302,14 +288,10 @@ export interface AppSettings {
   /** 列表版式偏好（错题本 / 学员页共用），本机记住，不参与同步 */
   layoutCols?: LayoutCols
   /**
-   * @deprecated 旧的天级间隔，仅用于兼容老数据，不再参与排程。
-   * 新排程见 lessonIntervalDays + reviewLessonSteps（按「课次」而非「天」）。
+   * 导出「按题型分组」的默认题型顺序（如单选 → 多选 → 填空 → 实验 → 计算）。
+   * 缺省或为空时沿用 DEFAULT_EXPORT_TYPE_ORDER；只在本机保存，不参与同步。
    */
-  reviewIntervals?: number[]
-  /** 上课周期（天）：一对一每周一次课填 7 */
-  lessonIntervalDays?: number
-  /** 复查阶梯，单位是「第几次课」：默认第 1/2/4/8 次课各复查一次，走完结案 */
-  reviewLessonSteps?: number[]
+  exportTypeOrder?: string[]
   /**
    * 统计时间范围（持久生效）：设置后自动用于统计页与 AI 分析。
    * 两端都可为空字符串，表示该端不限；整体为 null 或两端皆空表示「全部时间」。
@@ -413,6 +395,17 @@ export function gradeRank(grade: string): number {
 export const QUESTION_TYPES = ['单选题', '多选题', '填空题', '判断题', '解答题', '计算题', '实验题', '阅读理解', '作文题', '其他']
 
 /**
+ * 导出「按题型分组」的默认顺序：单选 → 多选 → 填空 → 实验 → 计算，
+ * 其余题型（判断题 / 解答题 / 阅读理解 / 作文题 / 其他）按 QUESTION_TYPES 的先后接在后面。
+ * 用户可在「设置 → 导出默认题型顺序」中调整并保存，未自定义时沿用此顺序。
+ */
+const EXPORT_TYPE_PRIORITY = ['单选题', '多选题', '填空题', '实验题', '计算题']
+export const DEFAULT_EXPORT_TYPE_ORDER: string[] = [
+  ...EXPORT_TYPE_PRIORITY,
+  ...QUESTION_TYPES.filter((type) => !EXPORT_TYPE_PRIORITY.includes(type))
+]
+
+/**
  * 常用学科候选。
  * 学科本身是自由文本（可填「道德与法治」这类冷门科目），这里只作为输入建议与快捷按钮。
  */
@@ -451,17 +444,3 @@ export const DEFAULT_ERROR_TAGS = [
   '粗心抄错',
   '知识遗忘'
 ]
-
-/** 艾宾浩斯默认间隔（天） */
-/** @deprecated 天级间隔，仅供老数据兼容；新排程用课次阶梯 */
-export const DEFAULT_REVIEW_INTERVALS = [1, 2, 4, 7, 15, 30, 60]
-
-/** 默认上课周期：一对一每周一次 */
-export const DEFAULT_LESSON_INTERVAL_DAYS = 7
-
-/**
- * 默认复查阶梯，单位是「第几次课」：
- * 答对一次 → 排到 1 次课后复查；再对 → 2 次课；再对 → 4 次课；再对 → 8 次课；再对即结案。
- * 一对一每周一次课，即约 1/2/4/8 周，累计 5 次确认后不再进复习队列。
- */
-export const DEFAULT_REVIEW_LESSON_STEPS = [1, 2, 4, 8]

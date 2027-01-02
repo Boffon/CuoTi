@@ -21,6 +21,10 @@ fn main() {
             storage::file_save,
             storage::file_read,
             storage::file_remove,
+            storage::asset_put,
+            storage::asset_get,
+            storage::asset_remove,
+            storage::asset_list,
             storage::write_file_at,
             webdav::webdav_request,
             ai_http::ai_request

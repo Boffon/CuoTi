@@ -123,7 +123,6 @@ export async function buildStudentExcel(input: StudentExcelInput): Promise<Stude
         ctx?.subject ?? '',
         question?.knowledge?.join('、') ?? '',
         RESULT_LABEL[attempt.result] ?? attempt.result,
-        attempt.duration_ms ? round(attempt.duration_ms / 1000, 1) : '',
         (attempt.created_at ?? '').replace('T', ' ').slice(0, 16)
       ])
     }
@@ -322,7 +321,6 @@ export async function buildStudentExcel(input: StudentExcelInput): Promise<Stude
         { header: '学科', width: 10 },
         { header: '知识点', width: 22 },
         { header: '结果', width: 10 },
-        { header: '耗时(秒)', width: 10 },
         { header: '登记时间', width: 18 }
       ],
       rows: attemptRows

@@ -9,6 +9,7 @@
  *   /dav/unauthorized 一律 401
  *   /dav/missing      目录不存在（PROPFIND 404）
  *   /dav/locked       PUT 返回 423
+ *   /dav/toobig       PUT 返回 413（模拟「服务器拒绝过大的上传」）
  *   /dav/html         不支持 WebDAV（405）
  *   /dav/conflict     第一次 PUT 返回 412，模拟并发写
  *   /dav/slow         所有请求延迟 2 秒（配合短超时测超时）
@@ -157,7 +158,9 @@ const server = createServer(async (req, res) => {
 
   if (req.method === 'PUT') {
     const body = await readBody(req)
-    if (area === 'conflict' && conflictHits === 0) {
+    if (area === 'toobig') return send(res, 413, 'payload too large')
+    // 只对快照文件本身模拟并发写冲突（图片资源 PUT 不带前置条件，不会撞 412）
+    if (area === 'conflict' && conflictHits === 0 && name === 'cuoti-sync.json') {
       conflictHits += 1
       return send(res, 412, 'precondition failed')
     }

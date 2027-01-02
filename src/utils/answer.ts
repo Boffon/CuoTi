@@ -1,7 +1,7 @@
 import type { Question } from '../types'
 import { hasContentDoc } from './layout'
 
-type AnswerLike = Pick<Question, 'answer' | 'answerBlocks' | 'answerImage'>
+type AnswerLike = Pick<Question, 'answer' | 'answerBlocks' | 'answerImage' | 'answerImageRef'>
 
 /**
  * 是否已有可用答案：文字、结构化块、答案原图三者任一存在即可。
@@ -9,7 +9,7 @@ type AnswerLike = Pick<Question, 'answer' | 'answerBlocks' | 'answerImage'>
  */
 export function hasAnswerContent(question: AnswerLike | null | undefined): boolean {
   if (!question) return false
-  return !!question.answer?.trim() || !!question.answerBlocks?.length || !!question.answerImage
+  return !!question.answer?.trim() || !!question.answerBlocks?.length || !!question.answerImage || !!question.answerImageRef
 }
 
 /** 图片题：没有可排版的题目文档，展示与导出都按原图处理 */
@@ -23,7 +23,7 @@ export function isImageQuestion(question: Pick<Question, 'content'> | null | und
  */
 export function isImageOnlyAnswer(question: AnswerLike | null | undefined): boolean {
   if (!question) return false
-  return !!question.answerImage && !question.answer?.trim() && !question.answerBlocks?.length
+  return (!!question.answerImage || !!question.answerImageRef) && !question.answer?.trim() && !question.answerBlocks?.length
 }
 
 /** 答案来源说明，用于界面提示 */

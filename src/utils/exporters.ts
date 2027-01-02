@@ -1,4 +1,5 @@
 import { PDFDocument } from 'pdf-lib'
+import { ensureQuestionImages } from './questionImages'
 import JSZip from 'jszip'
 import PptxGenJS from 'pptxgenjs'
 import type { ExportOptions, Question } from '../types'
@@ -442,6 +443,8 @@ export async function exportQuestions(
   options: ExportOptions,
   onProgress?: (progress: ExportProgress) => void
 ): Promise<ExportResult> {
+  // 题目图片平时在 assets 里按需加载，导出前统一取回内存
+  await ensureQuestionImages(questions)
   switch (format) {
     case 'pdf':
       return exportPdf(questions, options, onProgress)

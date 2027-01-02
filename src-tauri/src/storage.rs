@@ -33,6 +33,17 @@ pub struct FileRecord {
     pub data: String,
 }
 
+/// 通用资源记录：题目原图 / 答案图等按名称存进 assets 表，随库单文件备份。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetRecord {
+    pub name: String,
+    pub mime: String,
+    pub label: String,
+    /// base64 编码的原始字节
+    pub data: String,
+}
+
 #[derive(Debug, Serialize, Deserialize, Default)]
 struct StorageConfig {
     data_dir: String,
@@ -628,6 +639,101 @@ pub fn file_remove(
         )
         .map_err(error)?;
         Ok(())
+    })
+}
+
+/// 写入（或覆盖）一个图片/文件资源。
+#[tauri::command]
+pub fn asset_put(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    name: String,
+    mime: String,
+    label: String,
+    data_base64: String,
+) -> Result<(), String> {
+    let bytes = STANDARD
+        .decode(data_base64.as_bytes())
+        .map_err(|e| format!("资源数据解码失败：{e}"))?;
+    with_conn(&app, &state, |conn| {
+        conn.execute(
+            "INSERT INTO assets (name, mime, label, bytes) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(name) DO UPDATE SET mime = excluded.mime, label = excluded.label, bytes = excluded.bytes",
+            params![name, mime, label, bytes],
+        )
+        .map_err(error)?;
+        Ok(())
+    })
+}
+
+#[tauri::command]
+pub fn asset_get(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    name: String,
+) -> Result<Option<AssetRecord>, String> {
+    with_conn(&app, &state, |conn| {
+        let row: Option<(String, String, Vec<u8>)> = conn
+            .query_row(
+                "SELECT mime, label, bytes FROM assets WHERE name = ?1",
+                params![name],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(error)?;
+        Ok(row.map(|(mime, label, bytes)| AssetRecord {
+            name: name.clone(),
+            mime,
+            label,
+            data: STANDARD.encode(bytes),
+        }))
+    })
+}
+
+#[tauri::command]
+pub fn asset_remove(app: AppHandle, state: State<'_, DbState>, name: String) -> Result<(), String> {
+    with_conn(&app, &state, |conn| {
+        conn.execute("DELETE FROM assets WHERE name = ?1", params![name])
+            .map_err(error)?;
+        Ok(())
+    })
+}
+
+/// 按名称前缀列出资源（题目图片统一用 `qimg:` 前缀；不含试卷原文 `source:`）。
+#[tauri::command]
+pub fn asset_list(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    prefix: String,
+) -> Result<Vec<AssetRecord>, String> {
+    with_conn(&app, &state, |conn| {
+        let escaped = prefix
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("{escaped}%");
+        let mut stmt = conn
+            .prepare("SELECT name, mime, label, bytes FROM assets WHERE name LIKE ?1 ESCAPE '\\'")
+            .map_err(error)?;
+        let rows = stmt
+            .query_map(params![pattern], |row| {
+                let name: String = row.get(0)?;
+                let mime: String = row.get(1)?;
+                let label: String = row.get(2)?;
+                let bytes: Vec<u8> = row.get(3)?;
+                Ok(AssetRecord {
+                    name,
+                    mime,
+                    label,
+                    data: STANDARD.encode(bytes),
+                })
+            })
+            .map_err(error)?;
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row.map_err(error)?);
+        }
+        Ok(list)
     })
 }
 

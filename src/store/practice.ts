@@ -118,7 +118,6 @@ export async function submitExportCheckin(
       question_id: question.id,
       student_id: question.student_id ?? session.student_id ?? null,
       result: nextResult,
-      duration_ms: 0,
       created_at: nowIso
     }
     const attemptId = await db.put('attempts', withoutId(attempt))
@@ -138,7 +137,6 @@ export async function submitExportCheckin(
 
     const patch: Partial<Question> = {
       mastery: item.mastery,
-      review: undefined,
       wrong_count: Math.max(1, (question.wrong_count || 1) + wrongDelta),
       mastered_at: item.mastery === 2 ? question.mastered_at || today : undefined
     }
@@ -181,72 +179,8 @@ export async function updateSessionFeedback(
   return next
 }
 
-export function currentSession(): PracticeSession | undefined {
-  return ui.practiceSessionId == null ? undefined : state.sessions.find((s) => s.id === ui.practiceSessionId)
-}
-
 export function attemptsOfSession(sessionId: number): Attempt[] {
   return state.attempts.filter((a) => a.session_id === sessionId)
-}
-
-/**
- * 记录单条登记结果（保留接口兼容旧调用，已移除复习排程写入）
- */
-export async function recordAttempt(input: {
-  sessionId: number
-  question: Question
-  result: AttemptResult
-  durationMs: number
-  answerText?: string
-}): Promise<Attempt> {
-  const attempt: Attempt = {
-    id: 0,
-    session_id: input.sessionId,
-    question_id: input.question.id,
-    student_id: input.question.student_id ?? ui.activeStudentId ?? null,
-    result: input.result,
-    duration_ms: Math.max(0, Math.round(input.durationMs)),
-    answer_text: input.answerText,
-    created_at: new Date().toISOString()
-  }
-  const id = await db.put('attempts', withoutId(attempt))
-  attempt.id = id
-  state.attempts.push(attempt)
-
-  const mastery = resultToMastery(input.result)
-  const today = todayKey()
-  await updateQuestion(input.question.id, {
-    mastery,
-    wrong_count: (input.question.wrong_count || 0) + (input.result === 'right' ? 0 : 1),
-    last_wrong_at: input.result === 'right' ? input.question.last_wrong_at : today,
-    mastered_at: mastery === 2 ? input.question.mastered_at || today : undefined,
-    review: undefined
-  })
-  return attempt
-}
-
-export async function finishSession(sessionId: number): Promise<void> {
-  const index = state.sessions.findIndex((s) => s.id === sessionId)
-  if (index < 0) return
-  const attempts = attemptsOfSession(sessionId)
-  const next: PracticeSession = {
-    ...state.sessions[index],
-    status: 'done',
-    finished_at: new Date().toISOString(),
-    right_count: attempts.filter((a) => a.result === 'right').length
-  }
-  state.sessions[index] = next
-  await db.put('sessions', plainOf(next))
-  if (ui.practiceSessionId === sessionId) ui.practiceSessionId = null
-}
-
-export async function abandonSession(sessionId: number): Promise<void> {
-  const index = state.sessions.findIndex((s) => s.id === sessionId)
-  if (index < 0) return
-  const next: PracticeSession = { ...state.sessions[index], status: 'abandoned', finished_at: new Date().toISOString() }
-  state.sessions[index] = next
-  await db.put('sessions', plainOf(next))
-  if (ui.practiceSessionId === sessionId) ui.practiceSessionId = null
 }
 
 export async function deleteSession(sessionId: number): Promise<void> {

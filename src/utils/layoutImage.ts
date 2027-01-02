@@ -1,6 +1,7 @@
 import type { Question, Region } from '../types'
 import { canvasToDataUrl, composeDataUrls, cropCanvas } from './image'
 import { getPaperSource } from './source'
+import { ensureQuestionImages } from './questionImages'
 
 /** 区域截图的目标渲染宽度：越大越清晰，2400 已能保住小下标与分数线 */
 const REGION_RENDER_WIDTH = 2400
@@ -64,6 +65,7 @@ export async function buildRegionsImage(paperId: number, regions: Region[]): Pro
 
 /** 识别时重新按高分辨率渲染题目区域，避免小下标、分数线丢失 */
 export async function buildLayoutImage(question: Question): Promise<string> {
+  await ensureQuestionImages([question])
   if (!question.paper_id || !question.regions.length) return question.image
   const image = await buildRegionsImage(question.paper_id, question.regions)
   return image || question.image

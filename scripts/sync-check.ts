@@ -5,18 +5,21 @@
  *   npm run check:sync
  *
  * 覆盖：地址校验 → 快照规范 → 三方合并判定表 → 真实 HTTP 往返（含 401/404/423/412/超时/首次同步/覆盖云端）
+ *      → 题图资源分离（v2 快照：图片单独上传/下载/清理）与旧版 v1 快照迁移
  */
 import {
   WebdavError,
   checkRemotePath,
   checkWebdavUrl,
   DEFAULT_SYNC_TIMEOUT_MS,
+  describeWebdavError,
   normalizeSyncTimeout
 } from '../src/utils/webdav'
 import { createSyncPort } from '../src/utils/sync/port'
 import { planMerge } from '../src/utils/sync/merge'
 import { hashesOf, parseSnapshot, sameHashes, serializeSnapshot, toCanonical } from '../src/utils/sync/snapshot'
 import { runSync, testWebdav } from '../src/utils/sync/engine'
+import { assetPathOf } from '../src/utils/sync/assets'
 import type { SyncBaseline, SyncLocalData, SyncSnapshot, SyncStore, WebdavTransport } from '../src/utils/sync/types'
 
 const BASE = process.env.WEBDAV_BASE_URL || 'http://127.0.0.1:5178'
@@ -79,6 +82,34 @@ section('二、快照规范与哈希')
   const dirty = JSON.parse(serializeSnapshot(snap)) as Record<string, any>
   dirty.questions.push({ text: '没有 uid 的行' })
   check('丢弃缺 uid 的行而不是报错', parseSnapshot(dirty).questions.length === snap.questions.length)
+
+  // v2：快照不再内联图片，只带资源引用
+  const snapText = serializeSnapshot(snap)
+  check('快照版本为 2', snap.version === 2)
+  check('快照题目不再内联图片 dataURL', !('image' in snap.questions[0]) && !('answerImage' in snap.questions[0]))
+  check('快照题目保留图片引用', snap.questions[0].imageRef === 'qimg:q:test-1')
+  check('整份快照不含 data:image 内联串', !snapText.includes('data:image'))
+
+  // 向后兼容：仍能读取旧版 v1（图片内联在题目行里）
+  const legacy = JSON.parse(snapText) as Record<string, any>
+  legacy.version = 1
+  legacy.questions[0].image = TEST_IMAGE
+  delete legacy.questions[0].imageRef
+  let legacyOk = true
+  try {
+    const parsedLegacy = parseSnapshot(legacy)
+    legacyOk = parsedLegacy.questions.length === 1 && parsedLegacy.questions[0].image === TEST_IMAGE
+  } catch {
+    legacyOk = false
+  }
+  check('仍能解析旧版 v1 快照（图片内联）', legacyOk)
+  let v3Rejected = false
+  try {
+    parseSnapshot({ ...JSON.parse(snapText), version: 3 })
+  } catch (error) {
+    v3Rejected = /升级应用/.test((error as Error).message)
+  }
+  check('更高版本的快照提示升级应用', v3Rejected)
 }
 
 section('二之二、超时配置与坏快照分类')
@@ -192,18 +223,6 @@ section('三、三方合并判定')
     check('恢复记为 remote-wins', plan.report.conflicts.some((item) => item.uid === 's-2' && item.resolution === 'remote-wins'))
   }
 
-  // 设置项
-  {
-    const local2 = clone(local)
-    local2.settings = { lessonIntervalDays: 5 }
-    const plan = planMerge(local, local2, baseline)
-    check('设置项本地修改 → 保留本地', plan.merged.settings?.lessonIntervalDays === 5)
-    const remote = clone(local)
-    remote.settings = { lessonIntervalDays: 10 }
-    const plan2 = planMerge(remote, local, baseline)
-    check('设置项远端修改 → 采用远端', plan2.mutations.settings?.lessonIntervalDays === 10)
-  }
-
   // 悬空引用
   {
     const remote = clone(local)
@@ -216,6 +235,8 @@ section('三、三方合并判定')
 }
 
 // ---------------------------------------------------------------- 端口与网络
+
+const TEST_IMAGE = 'data:image/png;base64,AAAA'
 
 function localData(): SyncLocalData {
   return {
@@ -254,7 +275,8 @@ function localData(): SyncLocalData {
           student_name: '小林',
           channel: 'cut'
         },
-        image: 'data:image/png;base64,AAAA',
+        image: TEST_IMAGE,
+        imageRef: 'qimg:q:test-1',
         regions: [],
         text: '求导',
         answer: '2x',
@@ -271,15 +293,18 @@ function localData(): SyncLocalData {
     ],
     knowledge: [{ id: 5, uid: 'k-1', name: '导数', parent_id: null, subject: '数学' }],
     sessions: [],
-    attempts: [],
-    settings: { lessonIntervalDays: 7, reviewLessonSteps: [1, 2, 4, 8] }
+    attempts: []
   }
+}
+
+function emptyLocal(): SyncLocalData {
+  return { students: [], papers: [], knowledge: [], questions: [], sessions: [], attempts: [] }
 }
 
 function empty(): SyncSnapshot {
   return {
     format: 'cuoti-sync',
-    version: 1,
+    version: 2,
     deviceId: 'dev-b',
     createdAt: '2026-01-01T00:00:00.000Z',
     counts: {},
@@ -288,8 +313,7 @@ function empty(): SyncSnapshot {
     papers: [],
     questions: [],
     sessions: [],
-    attempts: [],
-    settings: null
+    attempts: []
   }
 }
 
@@ -331,14 +355,23 @@ function memoryRepo(seed: SyncLocalData) {
     sessions: [...seed.sessions],
     attempts: [...seed.attempts]
   }
-  let settings = { ...seed.settings }
+  /** 本地图片资源（对应桌面端的 assets 表）：ref → dataURL */
+  const assets = new Map<string, string>()
+  for (const question of seed.questions as any[]) {
+    for (const [field, refField] of [
+      ['image', 'imageRef'],
+      ['answerImage', 'answerImageRef']
+    ] as const) {
+      const ref = question?.[refField]
+      const value = question?.[field]
+      if (typeof ref === 'string' && ref && typeof value === 'string' && value.startsWith('data:')) assets.set(ref, value)
+    }
+  }
   let baseline: SyncBaseline | null = null
   let nextId = 9000
   return {
     data,
-    get settings() {
-      return settings
-    },
+    assets,
     repo: {
       rows: (store: SyncStore) => data[store],
       put: async (store: SyncStore, row: Record<string, any>) => {
@@ -346,21 +379,21 @@ function memoryRepo(seed: SyncLocalData) {
         const id = row.id ?? nextId++
         const saved = { ...row, id }
         const at = row.id ? list.findIndex((item) => item.id === row.id) : -1
+        // 新增行由 createSyncPort.apply 自己推进 rows 列表（与真实存储端口约定一致），这里只回写已有行
         if (at >= 0) list[at] = saved
-        else list.push(saved)
         return id
       },
       remove: async (store: SyncStore, id: number) => {
         data[store] = data[store].filter((item) => item.id !== id)
       },
-      patchSettings: async (patch: Record<string, any>) => {
-        settings = { ...settings, ...patch }
-      },
       getBaseline: async () => baseline,
       putBaseline: async (value: SyncBaseline) => {
         baseline = value
       },
-      readSettings: () => settings
+      readAsset: async (ref: string) => assets.get(ref) ?? null,
+      writeAsset: async (ref: string, dataUrl: string) => {
+        if (!assets.has(ref)) assets.set(ref, dataUrl)
+      }
     }
   }
 }
@@ -376,15 +409,21 @@ async function putCount(): Promise<number> {
   return data.putHits
 }
 
-async function remoteSnapshot(): Promise<SyncSnapshot | null> {
-  const response = await fetch(`${BASE}/dav/ok/cuoti-sync.json`, {
-    headers: { Authorization: `Basic ${Buffer.from('teacher:app-pass').toString('base64')}` }
-  })
+const AUTH_HEADERS = { Authorization: `Basic ${Buffer.from('teacher:app-pass').toString('base64')}` }
+
+/** 读取远端任意文件的文本（不存在返回 null） */
+async function rawFile(url: string): Promise<string | null> {
+  const response = await fetch(url, { headers: AUTH_HEADERS })
   if (response.status !== 200) return null
-  return parseSnapshot(await response.text())
+  return await response.text()
 }
 
-async function main(): Promise<void> {
+async function remoteSnapshot(): Promise<SyncSnapshot | null> {
+  const text = await rawFile(`${BASE}/dav/ok/cuoti-sync.json`)
+  return text == null ? null : parseSnapshot(text)
+}
+
+async function mainHttp(): Promise<void> {
   section('四、真实 HTTP 往返')
   await resetRemote()
 
@@ -406,9 +445,19 @@ async function main(): Promise<void> {
   check('首次同步后本地数据量不变', setup.data.students.length === 2)
   const remoteAfterFirst = await remoteSnapshot()
   check('远端已生成快照', !!remoteAfterFirst && remoteAfterFirst.students.length === 2)
-  check('快照含题目与图片', !!remoteAfterFirst && remoteAfterFirst.questions.length === 1)
+  check(
+    '远端快照含题目且只带图片引用',
+    !!remoteAfterFirst &&
+      remoteAfterFirst.questions.length === 1 &&
+      remoteAfterFirst.questions[0].imageRef === 'qimg:q:test-1' &&
+      !('image' in remoteAfterFirst.questions[0])
+  )
   check('快照不含本地 id', !!remoteAfterFirst && !('id' in (remoteAfterFirst.students[0] as Record<string, unknown>)))
   check('首次同步确实上传了', first.uploaded === true && first.pushedBytes > 0)
+  check(
+    '题图作为独立资源文件上传（内容是 dataURL）',
+    (await rawFile(`${BASE}/dav/ok/${assetPathOf('cuoti-sync.json', 'qimg:q:test-1')}`)) === TEST_IMAGE
+  )
 
   const putsBeforeSecond = await putCount()
   const again = await runSync(port, nodeTransport, {
@@ -506,6 +555,23 @@ async function main(): Promise<void> {
     'locked'
   )
   await expectError(
+    '服务器拒绝过大上传 → too-large',
+    () =>
+      runSync(createSyncPort(memoryRepo(localData()).repo), nodeTransport, {
+        url: `${BASE}/dav/toobig`,
+        username: 'teacher',
+        password: 'app-pass',
+        remotePath: 'cuoti-sync.json',
+        deviceId: 'dev-a'
+      }),
+    'too-large',
+    /HTTP 413/
+  )
+  {
+    const described = describeWebdavError(new WebdavError('too-large', '上传同步结果失败：上传内容过大（HTTP 413）'))
+    check('too-large 提示给出调大上传上限的建议', /上传上限/.test(described.hint), described.hint)
+  }
+  await expectError(
     '服务器 500 → server',
     () =>
       runSync(createSyncPort(memoryRepo(localData()).repo), nodeTransport, {
@@ -555,7 +621,150 @@ async function main(): Promise<void> {
     deviceId: 'dev-a'
   })
   check('遇到 412 自动重试并成功', true)
+}
 
+async function assetChecks(): Promise<void> {
+  section('五、题图资源分离（v2 快照）与旧快照迁移')
+  {
+    const area = `${BASE}/dav/assetsync`
+    const baseOptions = { username: 'teacher', password: 'app-pass', remotePath: 'cuoti-sync.json' }
+    const repoA = memoryRepo(localData())
+    const portA = createSyncPort(repoA.repo)
+    const firstA = await runSync(portA, nodeTransport, { ...baseOptions, url: area, deviceId: 'dev-a' })
+    const snapTextA = (await rawFile(`${area}/cuoti-sync.json`)) ?? ''
+    check(
+      '同步后远端快照很小且不含 data:image',
+      snapTextA.length > 0 && snapTextA.length < 4096 && !snapTextA.includes('data:image'),
+      String(snapTextA.length)
+    )
+    check('首次同步上传了快照', firstA.uploaded === true)
+    check(
+      '远端资源文件内容为该图 dataURL',
+      (await rawFile(`${area}/${assetPathOf('cuoti-sync.json', 'qimg:q:test-1')}`)) === TEST_IMAGE
+    )
+
+    // 全新设备 B（无本地数据、无本地图片）拉取：应下载图片资源
+    const repoB = memoryRepo(emptyLocal())
+    const portB = createSyncPort(repoB.repo)
+    const pullB = await runSync(portB, nodeTransport, { ...baseOptions, url: area, deviceId: 'dev-b' })
+    check(
+      '新设备拉取后题目只带引用',
+      repoB.data.questions.length === 1 &&
+        repoB.data.questions[0].imageRef === 'qimg:q:test-1' &&
+        !('image' in repoB.data.questions[0])
+    )
+    check('新设备自动下载图片资源到本地', repoB.assets.get('qimg:q:test-1') === TEST_IMAGE)
+    check('拉取无改动时不重复上传快照', pullB.uploaded === false)
+
+    // 设备 B 只改题目文字：只上传快照，不重复上传图片
+    repoB.data.questions[0].text = '求导（B 修改）'
+    const putBeforeB = await putCount()
+    const pushB = await runSync(portB, nodeTransport, { ...baseOptions, url: area, deviceId: 'dev-b' })
+    const putAfterB = await putCount()
+    check('仅改题目文字时只上传快照一次（不重传图片）', pushB.uploaded === true && putAfterB === putBeforeB + 1, `${putBeforeB} → ${putAfterB}`)
+
+    // 设备 A 拉回文字修改（本地已有图片，无需下载）
+    const pullA = await runSync(portA, nodeTransport, { ...baseOptions, url: area, deviceId: 'dev-a' })
+    check('另一端拉回文字修改', repoA.data.questions[0]?.text === '求导（B 修改）', String(repoA.data.questions[0]?.text))
+    check('已有图片无需重新下载或上传', pullA.uploaded === false)
+
+    // 设备 B 删除题目 → 同步后远端快照移除该题并清理旧图片
+    repoB.data.questions = []
+    const gcB = await runSync(portB, nodeTransport, { ...baseOptions, url: area, deviceId: 'dev-b' })
+    check('删除题目后远端快照不再含该题', gcB.snapshot.questions.length === 0)
+    check('删除题目后远端旧图片被清理', (await rawFile(`${area}/${assetPathOf('cuoti-sync.json', 'qimg:q:test-1')}`)) === null)
+  }
+
+  {
+    // 旧版 v1 快照（图片内联）迁移：拉取 → 抬成引用 → 上传资源 + v2 快照
+    const area = `${BASE}/dav/legacyv1`
+    const legacySnapshot = {
+      format: 'cuoti-sync',
+      version: 1,
+      deviceId: 'old-device',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      counts: {},
+      students: [],
+      knowledge: [],
+      papers: [],
+      sessions: [],
+      attempts: [],
+      questions: [
+        {
+          uid: 'q-old',
+          text: '旧版题',
+          image: TEST_IMAGE,
+          answer: '',
+          regions: [],
+          knowledge: [],
+          error_tags: [],
+          mastery: 0,
+          wrong_count: 1,
+          difficulty: 3,
+          question_type: '解答题',
+          created_at: '2026-03-01T00:00:00.000Z',
+          order: 1,
+          paperUid: null,
+          studentUid: null,
+          source: null
+        }
+      ]
+    }
+    await fetch(`${area}/cuoti-sync.json`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(legacySnapshot)
+    })
+    const repoC = memoryRepo(emptyLocal())
+    const portC = createSyncPort(repoC.repo)
+    const migrateC = await runSync(portC, nodeTransport, {
+      url: area,
+      username: 'teacher',
+      password: 'app-pass',
+      remotePath: 'cuoti-sync.json',
+      deviceId: 'dev-c'
+    })
+    const migratedRef = repoC.data.questions[0]?.imageRef as string | undefined
+    check(
+      '旧版 v1 快照可拉取并迁移成 v2 引用',
+      repoC.data.questions.length === 1 &&
+        typeof migratedRef === 'string' &&
+        migratedRef.startsWith('qimg:q:L') &&
+        !('image' in repoC.data.questions[0]),
+      String(migratedRef)
+    )
+    check('迁移出的图片写入本地资源', !!migratedRef && repoC.assets.get(migratedRef) === TEST_IMAGE)
+    check(
+      '迁移后上传 v2 快照与独立资源文件',
+      migrateC.uploaded === true && (await rawFile(`${area}/${assetPathOf('cuoti-sync.json', migratedRef!)}`)) === TEST_IMAGE
+    )
+    const remoteLegacy = (await rawFile(`${area}/cuoti-sync.json`)) ?? ''
+    check(
+      '远端旧快照已升级为 v2（不再内联 dataURL）',
+      remoteLegacy.includes('"version": 2') && !remoteLegacy.includes('data:image'),
+      remoteLegacy.slice(0, 80)
+    )
+
+    // 另一台全新设备拉取迁移后的快照：拿到同一引用并下载图片
+    const repoD = memoryRepo(emptyLocal())
+    const portD = createSyncPort(repoD.repo)
+    await runSync(portD, nodeTransport, {
+      url: area,
+      username: 'teacher',
+      password: 'app-pass',
+      remotePath: 'cuoti-sync.json',
+      deviceId: 'dev-d'
+    })
+    check(
+      '另一端拉到迁移后的引用并下载到图片',
+      !!migratedRef && repoD.data.questions[0]?.imageRef === migratedRef && repoD.assets.get(migratedRef) === TEST_IMAGE
+    )
+  }
+}
+
+async function main(): Promise<void> {
+  await mainHttp()
+  await assetChecks()
   console.log(`\n结果：${passed} 通过，${failed} 失败`)
   if (failed) process.exitCode = 1
 }

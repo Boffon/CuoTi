@@ -1,19 +1,21 @@
 import { watch } from 'vue'
 import { db, repositories } from '../db'
 import { disposeAllSources } from '../utils/source'
-import { DEFAULT_LESSON_INTERVAL_DAYS, DEFAULT_REVIEW_LESSON_STEPS, type AppSettings, type Question, type StatsRange } from '../types'
+import type { AppSettings, Question, StatsRange } from '../types'
 import { defaultSettings, resetBatchLayout, state, ui } from './state'
 import { normalizeAiProfiles, saveSettings, setActiveStudent } from './settings'
 import { normalizeLoadedQuestion } from './questions'
 import { normalizeLayoutCols } from '../utils/layoutMode'
+import { normalizeExportTypeOrder } from '../utils/questionOrder'
+import { migrateInlineQuestionImages } from './questionRepo'
 import { setActivePrompts } from '../utils/prompts'
 
 export * from './state'
 export * from './students'
 export * from './papers'
 export * from './questions'
+export * from './questionShare'
 export * from './practice'
-export * from './cadence'
 export * from './settings'
 export * from './sync'
 
@@ -55,6 +57,9 @@ async function cleanupLegacyPresetKnowledge(): Promise<void> {
   await db.put('settings', { key: PRESET_CLEANUP_KEY, value: true })
 }
 
+/** 旧版设置里已下线的字段：读入时直接丢弃，不再沿用也不再参与同步 */
+const LEGACY_SETTINGS_KEYS = ['reviewIntervals', 'lessonIntervalDays', 'reviewLessonSteps'] as const
+
 function mergeSettings(saved: AppSettings | undefined): AppSettings {
   const merged: AppSettings = !saved
     ? structuredClone(defaultSettings)
@@ -62,19 +67,51 @@ function mergeSettings(saved: AppSettings | undefined): AppSettings {
         ...defaultSettings,
         ...saved,
         ai: { ...defaultSettings.ai, ...(saved.ai ?? {}) },
-        aiPrompts: saved.aiPrompts ? { ...saved.aiPrompts } : {},
-        lessonIntervalDays:
-          saved.lessonIntervalDays && saved.lessonIntervalDays > 0
-            ? saved.lessonIntervalDays
-            : DEFAULT_LESSON_INTERVAL_DAYS,
-        reviewLessonSteps: saved.reviewLessonSteps?.length ? saved.reviewLessonSteps : DEFAULT_REVIEW_LESSON_STEPS
+        aiPrompts: saved.aiPrompts ? { ...saved.aiPrompts } : {}
       }
+  for (const key of LEGACY_SETTINGS_KEYS) delete (merged as unknown as Record<string, unknown>)[key]
   const normalized = normalizeAiProfiles(merged)
   return {
     ...merged,
     ai: normalized.ai,
     aiProfiles: normalized.aiProfiles,
-    activeAiProfileId: normalized.activeAiProfileId
+    activeAiProfileId: normalized.activeAiProfileId,
+    // 未自定义（缺省 / 空 / 旧数据）时回落到默认题型顺序，并补齐缺失的已知题型
+    exportTypeOrder: normalizeExportTypeOrder(merged.exportTypeOrder)
+  }
+}
+
+/**
+ * 清理旧版本留下的废弃字段（复习排程 / 重点标记 / 下次上课日 / 作答耗时）。
+ * 不清理的话这些字段会一直跟着记录走，还会被同步快照原样上传。
+ * 只改写真正带废弃字段的行，其余数据不动。
+ */
+async function cleanupDeprecatedFields(): Promise<void> {
+  const dropKeys = (row: object, keys: readonly string[]): boolean => {
+    let touched = false
+    for (const key of keys) {
+      if (key in row) {
+        delete (row as Record<string, unknown>)[key]
+        touched = true
+      }
+    }
+    return touched
+  }
+
+  for (const question of state.questions as unknown as Record<string, unknown>[]) {
+    if (dropKeys(question, ['review', 'starred'])) {
+      await db.put('questions', JSON.parse(JSON.stringify(question)) as Question)
+    }
+  }
+  for (const student of state.students as unknown as Record<string, unknown>[]) {
+    if (dropKeys(student, ['next_lesson_at'])) {
+      await db.put('students', JSON.parse(JSON.stringify(student)))
+    }
+  }
+  for (const attempt of state.attempts as unknown as Record<string, unknown>[]) {
+    if (dropKeys(attempt, ['duration_ms', 'answer_text'])) {
+      await db.put('attempts', JSON.parse(JSON.stringify(attempt)))
+    }
   }
 }
 
@@ -103,6 +140,8 @@ export async function initStore(): Promise<void> {
   ui.layoutCols = normalizeLayoutCols(state.settings.layoutCols)
 
   await cleanupLegacyPresetKnowledge()
+  await cleanupDeprecatedFields()
+  await migrateInlineQuestionImages()
 
   // 恢复上次选中的学员；没有就取第一个未归档的
   suppressStudentSync = true
@@ -131,7 +170,6 @@ export async function reloadStore(): Promise<void> {
   ui.activeQuestionId = null
   ui.pendingPaperId = null
   ui.exportIds = []
-  ui.reviewIds = []
   ui.bankKeyword = ''
   ui.cutPageByPaper = {}
   ui.pendingAnswers = []

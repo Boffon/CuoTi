@@ -2,6 +2,8 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import {
   Check,
+  ChevronDown,
+  ChevronUp,
   CircleAlert,
   CircleCheck,
   CloudUpload,
@@ -10,6 +12,7 @@ import {
   Eye,
   EyeOff,
   FolderOpen,
+  ListOrdered,
   Loader2,
   MessageSquareCode,
   PlugZap,
@@ -34,6 +37,7 @@ import {
   normalizeAiProfiles,
   reloadStore,
   runWebdavSync,
+  saveSettings,
   saveWebdavConfig,
   state,
   switchAiProfile,
@@ -44,6 +48,7 @@ import {
   validateWebdavConfig
 } from '../store'
 import { db } from '../db'
+import { clearImageCache } from '../utils/questionImages'
 import { PROVIDER_PRESETS, listModels, testConnection } from '../utils/ai'
 import { PROMPT_ITEMS, isPromptCustomized } from '../utils/prompts'
 import { disposeAllSources } from '../utils/source'
@@ -51,7 +56,8 @@ import { changeDataDir, getStorageState, openDataDir } from '../utils/storage'
 import { checkRemotePath, checkWebdavUrl, DEFAULT_REMOTE_PATH, SYNC_TIMEOUT_OPTIONS } from '../utils/webdav'
 import { SYNC_STORE_LABELS } from '../utils/sync/types'
 import { toast } from '../composables/toast'
-import type { AiProfile } from '../types'
+import { DEFAULT_EXPORT_TYPE_ORDER, type AiProfile } from '../types'
+import { normalizeExportTypeOrder } from '../utils/questionOrder'
 
 const desktop = isTauri()
 const settingsTab = ref<'general' | 'prompts'>('general')
@@ -75,6 +81,49 @@ const dataDir = ref('')
 const pendingDir = ref('')
 const applyingDir = ref(false)
 const confirmClear = ref(false)
+
+/** 导出默认题型顺序：草稿调整，点「保存为默认顺序」后写入设置，后续导出沿用同一顺序 */
+const savedTypeOrder = computed(() => normalizeExportTypeOrder(state.settings.exportTypeOrder))
+const typeOrderDraft = ref<string[]>(normalizeExportTypeOrder(state.settings.exportTypeOrder))
+const typeOrderDirty = computed(() => typeOrderDraft.value.join('|') !== savedTypeOrder.value.join('|'))
+const typeOrderIsDefault = computed(() => typeOrderDraft.value.join('|') === DEFAULT_EXPORT_TYPE_ORDER.join('|'))
+const savingTypeOrder = ref(false)
+
+// 已保存顺序变化（保存成功 / 重新加载数据）时同步草稿
+watch(
+  () => savedTypeOrder.value.join('|'),
+  (key) => {
+    typeOrderDraft.value = key ? key.split('|') : [...DEFAULT_EXPORT_TYPE_ORDER]
+  }
+)
+
+function moveTypeOrder(index: number, delta: number): void {
+  const target = index + delta
+  if (target < 0 || target >= typeOrderDraft.value.length) return
+  const next = [...typeOrderDraft.value]
+  const [item] = next.splice(index, 1)
+  next.splice(target, 0, item)
+  typeOrderDraft.value = next
+}
+
+function resetTypeOrder(): void {
+  typeOrderDraft.value = [...DEFAULT_EXPORT_TYPE_ORDER]
+}
+
+async function saveTypeOrder(): Promise<void> {
+  if (!typeOrderDirty.value) return
+  savingTypeOrder.value = true
+  try {
+    const next = normalizeExportTypeOrder(typeOrderDraft.value)
+    await saveSettings({ exportTypeOrder: next })
+    typeOrderDraft.value = [...next]
+    toast('已保存默认导出题型顺序，之后的导出按此顺序排列', 'success', 2800)
+  } catch (error) {
+    toast('保存失败：' + ((error as Error).message || '未知错误'), 'error')
+  } finally {
+    savingTypeOrder.value = false
+  }
+}
 
 function loadProfileIntoForm(profile: AiProfile) {
   editingProfileId.value = profile.id
@@ -363,6 +412,8 @@ async function clearAllData() {
   await db.clear('questions')
   await db.clear('papers')
   await db.clear('files')
+  await db.clear('assets')
+  clearImageCache()
   await db.clear('knowledge')
   await db.clear('students')
   await db.clear('sessions')
@@ -733,6 +784,48 @@ onMounted(() => {
 
         <div>
           <div class="card card-pad" style="margin-bottom: 16px">
+            <div class="section-title"><ListOrdered :size="16" style="color: var(--accent)" /> 导出默认题型顺序</div>
+            <div class="hint" style="margin-bottom: 10px; line-height: 1.7">
+              「导出」页选择「按题型分组」时按此顺序排列，同题型内保持原顺序。点箭头调整后保存，之后的导出立即沿用；
+              未自定义时使用系统默认：{{ DEFAULT_EXPORT_TYPE_ORDER.join(' → ') }}。
+            </div>
+            <div class="type-order-list">
+              <div v-for="(type, index) in typeOrderDraft" :key="type" class="type-order-item">
+                <span class="type-order-index">{{ index + 1 }}</span>
+                <span class="type-order-name">{{ type }}</span>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-icon type-order-btn"
+                  :disabled="index === 0"
+                  title="上移"
+                  @click="moveTypeOrder(index, -1)"
+                >
+                  <ChevronUp :size="14" />
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-icon type-order-btn"
+                  :disabled="index === typeOrderDraft.length - 1"
+                  title="下移"
+                  @click="moveTypeOrder(index, 1)"
+                >
+                  <ChevronDown :size="14" />
+                </button>
+              </div>
+            </div>
+            <div class="type-order-actions">
+              <button class="btn btn-primary btn-sm" :disabled="!typeOrderDirty || savingTypeOrder" @click="saveTypeOrder">
+                <Loader2 v-if="savingTypeOrder" :size="13" class="spin" />
+                <Save v-else :size="13" /> 保存为默认顺序
+              </button>
+              <button class="btn btn-sm" :disabled="typeOrderIsDefault" @click="resetTypeOrder">恢复系统默认</button>
+              <span v-if="typeOrderDirty" class="hint">有未保存的调整</span>
+              <span v-else-if="typeOrderIsDefault" class="hint">当前为系统默认顺序</span>
+              <span v-else class="hint">当前为已保存的自定义顺序</span>
+            </div>
+          </div>
+
+          <div class="card card-pad" style="margin-bottom: 16px">
             <div class="section-title"><Database :size="16" style="color: var(--accent)" /> 本地数据</div>
             <div class="stat-grid">
               <div class="stat">
@@ -749,7 +842,7 @@ onMounted(() => {
               </div>
               <div class="stat">
                 <div class="stat-value">{{ state.sessions.filter((s) => s.status === 'done').length }}</div>
-                <div class="stat-label">次练习</div>
+                <div class="stat-label">份已登记重做单</div>
               </div>
             </div>
             <div v-if="desktop" class="hint" style="margin-top: 10px">
@@ -825,295 +918,4 @@ onMounted(() => {
   </div>
 </template>
 
-<style scoped>
-.settings-view {
-  flex-direction: column;
-}
-.settings-subnav {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 16px;
-  background: #fff;
-  border-bottom: 1px solid var(--border);
-  flex-shrink: 0;
-  flex-wrap: wrap;
-}
-.subnav-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 32px;
-  padding: 0 12px;
-  border-radius: 8px;
-  border: 1px solid transparent;
-  background: transparent;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text-2);
-  cursor: pointer;
-  transition: all 0.14s;
-}
-.subnav-tab:hover {
-  background: #f4f6fc;
-  color: var(--text);
-}
-.subnav-tab.active {
-  background: #eef1ff;
-  border-color: #d6ddfb;
-  color: #4338ca;
-}
-.subnav-badge {
-  font-size: 11px;
-  font-weight: 600;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: rgba(67, 56, 202, 0.1);
-  color: #4338ca;
-}
-.profile-list {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
-  gap: 8px;
-}
-.profile-chip {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 10px;
-  border-radius: 9px;
-  border: 1px solid var(--border);
-  background: #fafbfe;
-  cursor: pointer;
-  transition: all 0.14s;
-  min-width: 0;
-}
-.profile-chip:hover {
-  border-color: #c7d0ee;
-  background: #f5f7ff;
-}
-.profile-chip.active {
-  border-color: var(--accent);
-  background: #eef1ff;
-  box-shadow: 0 0 0 2px rgba(79, 70, 229, 0.08);
-}
-.profile-chip.is-draft {
-  border-style: dashed;
-}
-.profile-chip-main {
-  flex: 1;
-  min-width: 0;
-}
-.profile-chip-name {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--text);
-}
-.profile-chip-name span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.profile-chip-sub {
-  margin-top: 2px;
-  font-size: 10.5px;
-  color: var(--text-3);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.profile-del {
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  border: none;
-  background: transparent;
-  color: var(--text-3);
-  display: grid;
-  place-items: center;
-  cursor: pointer;
-  flex-shrink: 0;
-}
-.profile-del:hover {
-  background: #fee2e2;
-  color: #dc2626;
-}
-.settings-page {
-  overflow: auto;
-}
-.settings-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 16px;
-  max-width: 1180px;
-  margin: 0 auto;
-  align-items: start;
-}
-.key-toggle {
-  position: absolute;
-  right: 6px;
-  top: 50%;
-  transform: translateY(-50%);
-  border: 0;
-  background: transparent;
-  color: var(--text-3);
-  padding: 4px;
-  border-radius: 5px;
-  display: grid;
-  place-items: center;
-}
-.key-toggle:hover {
-  background: #f2f4fa;
-}
-.dir-box {
-  margin-top: 8px;
-  padding: 9px 11px;
-  border: 1px solid var(--border);
-  background: var(--surface-2);
-  border-radius: 8px;
-  font-family: ui-monospace, monospace;
-  font-size: 11.5px;
-  color: var(--text-2);
-  line-height: 1.6;
-  word-break: break-all;
-}
-.stat-grid {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 8px;
-}
-.stat {
-  background: #f8f9fd;
-  border: 1px solid #eef0f6;
-  border-radius: 9px;
-  padding: 10px;
-  text-align: center;
-}
-.stat-value {
-  font-size: 18px;
-  font-weight: 700;
-  color: var(--text);
-  letter-spacing: -0.3px;
-}
-.stat-label {
-  font-size: 11px;
-  color: var(--text-3);
-  margin-top: 2px;
-}
-.spin {
-  animation: spin 0.8s linear infinite;
-}
-.dav-check {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 34px;
-  font-size: 12.5px;
-  color: var(--text-2);
-  user-select: none;
-}
-.dav-check input {
-  width: 15px;
-  height: 15px;
-  accent-color: var(--accent);
-}
-.dav-scope {
-  margin-top: 4px;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  background: var(--surface-2);
-  border-radius: 8px;
-  font-size: 11.5px;
-  line-height: 1.8;
-  color: var(--text-2);
-}
-.dav-status {
-  margin-top: 12px;
-  padding: 10px 12px;
-  border: 1px solid #dfe6fb;
-  background: #f4f7ff;
-  border-radius: 8px;
-}
-.dav-status.is-ok {
-  border-color: #d8ecd9;
-  background: #f3fbf4;
-}
-.dav-status.is-error {
-  border-color: #f4dcd5;
-  background: #fdf5f3;
-}
-.dav-status-head {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--text);
-}
-.dav-status.is-error .dav-status-head {
-  color: var(--danger);
-}
-.dav-bar {
-  margin-top: 8px;
-  height: 5px;
-  border-radius: 999px;
-  background: #e4e9f7;
-  overflow: hidden;
-}
-.dav-bar span {
-  display: block;
-  height: 100%;
-  border-radius: 999px;
-  background: var(--accent);
-  transition: width 0.35s ease;
-}
-.dav-conflicts {
-  margin-top: 10px;
-  padding: 10px 12px;
-  border: 1px dashed #f0dfc2;
-  background: #fffdf6;
-  border-radius: 8px;
-}
-.dav-conflicts-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  font-weight: 600;
-  color: #8a6320;
-  margin-bottom: 6px;
-}
-.dav-conflict-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 11.5px;
-  color: var(--text-2);
-  padding: 2px 0;
-}
-.dav-conflict-store {
-  flex: none;
-  padding: 1px 6px;
-  border-radius: 5px;
-  background: #f2f4fa;
-  color: var(--text-3);
-}
-.dav-conflict-label {
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.dav-conflict-act {
-  flex: none;
-  color: var(--text-3);
-}
-@media (max-width: 1100px) {
-  .settings-grid {
-    grid-template-columns: 1fr;
-  }
-}
-</style>
+<style scoped src="./SettingsView.css"></style>

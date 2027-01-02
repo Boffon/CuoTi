@@ -1,5 +1,5 @@
 import { reactive } from 'vue'
-import { DEFAULT_LESSON_INTERVAL_DAYS, DEFAULT_REVIEW_LESSON_STEPS, type AppSettings, type Attempt, type KnowledgePoint, type LayoutCols, type Paper, type PracticeSession, type Question, type Region, type Student } from '../types'
+import { DEFAULT_EXPORT_TYPE_ORDER, type AppSettings, type Attempt, type KnowledgePoint, type LayoutCols, type Paper, type PracticeSession, type Question, type Region, type Student } from '../types'
 import { DEFAULT_SYNC_TIMEOUT_MS } from '../utils/webdav'
 
 export type ViewKey = 'students' | 'import' | 'cut' | 'bank' | 'export' | 'stats' | 'settings'
@@ -29,10 +29,8 @@ export interface UiState {
   activeQuestionId: number | null
   /** 从其他视图跳入题库后，需要自动打开的题目文档 id */
   pendingPaperId: number | null
-  /** 题库勾选：用于导出、批量编辑与自选练习 */
+  /** 题库勾选：用于导出、批量编辑 */
   exportIds: number[]
-  /** 独立的复习勾选集合；与导出勾选分离，避免一次复习改动导出清单 */
-  reviewIds: number[]
   /** 列表版式：每行 1 / 2 / 4 列（跨页面共用一份偏好，随设置持久化） */
   layoutCols: LayoutCols
   bankKeyword: string
@@ -59,10 +57,10 @@ export const defaultSettings: AppSettings = {
     timeoutMs: 60000
   },
   activeStudentId: null,
-  lessonIntervalDays: DEFAULT_LESSON_INTERVAL_DAYS,
-  reviewLessonSteps: DEFAULT_REVIEW_LESSON_STEPS,
   // 默认双列：和改造前 auto-fill（正文 ~700px 时正好两列）视觉一致
   layoutCols: 2,
+  // 导出「按题型分组」默认顺序：单选 → 多选 → 填空 → 实验 → 计算 → 其余题型；用户可在设置里调整
+  exportTypeOrder: [...DEFAULT_EXPORT_TYPE_ORDER],
   // WebDAV 默认空配置：字段先占位，设置页才有一个可编辑、可校验的对象
   webdav: {
     url: '',
@@ -92,7 +90,6 @@ export const ui = reactive<UiState>({
   activeQuestionId: null,
   pendingPaperId: null,
   exportIds: [],
-  reviewIds: [],
   layoutCols: 2,
   bankKeyword: '',
   cutPageByPaper: {},
